@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +23,9 @@ type HttpsServer struct {
 	listener         net.Listener
 	httpsListenerMap sync.Map
 	hostIdCertMap    sync.Map
+
+	defaultCertOnce     sync.Once
+	defaultCertListener *HttpsListener
 }
 
 func NewHttpsServer(l net.Listener, bridge NetBridge, useCache bool, cacheLen int, upstreamResponseTimeout time.Duration) *HttpsServer {
@@ -51,11 +55,18 @@ func (https *HttpsServer) Start() error {
 			logs.Debug("the url %s can't be parsed!,remote addr %s", serverName, c.RemoteAddr().String())
 			return
 		} else {
-			if host.CertFilePath == "" || host.KeyFilePath == "" {
-				https.handleHttps2(c, serverName, rb, r)
-			} else {
+			if host.CertFilePath != "" && host.KeyFilePath != "" {
 				logs.Debug("使用上传证书")
 				https.cert(host, c, rb, host.CertFilePath, host.KeyFilePath)
+			} else if shouldTerminateDefaultHTTPS() {
+				if _, ok := defaultCertificates.certificate(); ok {
+					https.certWithDefault(c, rb)
+				} else {
+					// 未配置或默认证书不可用时回退到 TLS 透传，避免现有站点中断
+					https.handleHttps2(c, serverName, rb, r)
+				}
+			} else {
+				https.handleHttps2(c, serverName, rb, r)
 			}
 		}
 	})
@@ -179,6 +190,39 @@ func (https *HttpsServer) NewHttps(l net.Listener, certFile string, keyFile stri
 		logs.Error(https.NewServerWithTls(0, "https", l, certFile, keyFile))
 
 	}()
+}
+
+// certWithDefault terminates TLS with the global wildcard certificate
+// configured through https_default_cert_file / https_default_key_file.
+func (https *HttpsServer) certWithDefault(c net.Conn, rb []byte) {
+	l := https.getDefaultCertListener()
+	if l == nil {
+		_ = c.Close()
+		return
+	}
+	acceptConn := conn.NewConn(c)
+	acceptConn.Rb = rb
+	l.acceptConn <- acceptConn
+}
+
+func (https *HttpsServer) getDefaultCertListener() *HttpsListener {
+	https.defaultCertOnce.Do(func() {
+		l := NewHttpsListener(https.listener)
+		config := &tls.Config{
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				cert, ok := defaultCertificates.certificate()
+				if !ok || cert == nil {
+					return nil, errors.New("https default certificate is not available")
+				}
+				return cert, nil
+			},
+		}
+		https.defaultCertListener = l
+		go func() {
+			logs.Error(https.NewServerWithTLSConfig("https", l, config))
+		}()
+	})
+	return https.defaultCertListener
 }
 
 // handle the https which is just proxy to other client

@@ -113,6 +113,12 @@ func WebSocketHttpReverseProxy(s *httpServer) *HttpReverseProxy {
 		Director: func(r *http.Request) {
 			host := r.Context().Value("host").(*file.Host)
 			common.ChangeHostAndHeader(r, host.HostChange, host.HeaderChange, "")
+			if target, ok := r.Context().Value("target").(string); ok && common.TargetStripsLocationPrefix(target) && r.URL != nil {
+				if rewritten, ok := common.StripLocationPrefix(r.URL.Path, host.Location); ok {
+					r.URL.Path = rewritten
+					r.URL.RawPath = ""
+				}
+			}
 		},
 		Transport: &http.Transport{
 			ResponseHeaderTimeout: rp.responseHeaderTimeout,
@@ -134,6 +140,8 @@ func WebSocketHttpReverseProxy(s *httpServer) *HttpReverseProxy {
 				accessLog := ctx.Value("accessLog").(*httpAccessLogRecord)
 
 				lk = conn.NewLink("http", targetAddr, host.Client.Cnf.Crypt, host.Client.Cnf.Compress, r.RemoteAddr, host.Target.LocalProxy)
+				lk.TargetTLS = true
+				lk.TargetServerName = common.HostWithoutPort(r.Host)
 				lk.SetTargetHosts(targetHosts)
 				lk.SetTargetConnectRetryHook(accessLog.TargetConnectRetryHook("local_proxy"))
 				targetConnectStart := time.Now()
@@ -192,6 +200,8 @@ func WebSocketHttpReverseProxy(s *httpServer) *HttpReverseProxy {
 		accessLog := ctx.Value("accessLog").(*httpAccessLogRecord)
 
 		lk = conn.NewLink("tcp", targetAddr, host.Client.Cnf.Crypt, host.Client.Cnf.Compress, r.RemoteAddr, host.Target.LocalProxy)
+		lk.TargetTLS = true
+		lk.TargetServerName = common.HostWithoutPort(r.Host)
 		lk.SetTargetHosts(targetHosts)
 		lk.SetTargetConnectRetryHook(accessLog.TargetConnectRetryHook("local_proxy"))
 		targetConnectStart := time.Now()

@@ -2,11 +2,13 @@ package client
 
 import (
 	"container/heap"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 
+	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/conn"
 	"ehang.io/nps/lib/file"
 	"ehang.io/nps/lib/sheap"
@@ -70,18 +72,34 @@ func check(t *file.Health) {
 	var err error
 	var rs *http.Response
 	for _, v := range arr {
-		if t.HealthCheckType == "tcp" {
+		addr, useTLS, parseErr := common.ParseTargetAddress(v)
+		if parseErr != nil {
+			err = parseErr
+		} else if t.HealthCheckType == "tcp" {
 			var c net.Conn
-			c, err = net.DialTimeout("tcp", v, time.Duration(t.HealthCheckTimeout)*time.Second)
+			c, err = net.DialTimeout("tcp", addr, time.Duration(t.HealthCheckTimeout)*time.Second)
 			if err == nil {
 				c.Close()
 			}
 		} else {
-			client := &http.Client{}
-			client.Timeout = time.Duration(t.HealthCheckTimeout) * time.Second
-			rs, err = client.Get("http://" + v + t.HttpHealthUrl)
-			if err == nil && rs.StatusCode != 200 {
-				err = errors.New("status code is not match")
+			scheme := "http"
+			if useTLS {
+				scheme = "https"
+			}
+			client := &http.Client{
+				Timeout: time.Duration(t.HealthCheckTimeout) * time.Second,
+				Transport: &http.Transport{
+					TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
+				},
+			}
+			rs, err = client.Get(scheme + "://" + addr + t.HttpHealthUrl)
+			if err == nil {
+				if rs.Body != nil {
+					rs.Body.Close()
+				}
+				if rs.StatusCode != 200 {
+					err = errors.New("status code is not match")
+				}
 			}
 		}
 		t.Lock()

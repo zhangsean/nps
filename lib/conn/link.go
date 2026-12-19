@@ -22,6 +22,8 @@ type Link struct {
 	Compress               bool
 	LocalProxy             bool
 	RemoteAddr             string
+	TargetTLS              bool   //目标的 https:// 地址使用 TLS 连接（忽略后端证书错误）
+	TargetServerName       string //目标为 IP 时用于后端 TLS 握手的 SNI
 	Option                 Options
 	TargetConnectRetryHook TargetConnectRetryHook `json:"-"`
 }

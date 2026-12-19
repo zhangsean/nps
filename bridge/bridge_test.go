@@ -170,7 +170,7 @@ func TestDialLocalProxyTargetsWithRetryPollsTargets(t *testing.T) {
 	}()
 
 	tunnel := NewTunnel(0, "tcp", false, &sync.Map{}, 60, 1, 1, 1, 0)
-	conn, err := tunnel.dialLocalProxyTargetsWithRetry("tcp", []string{badTarget, goodListener.Addr().String()}, nil)
+	conn, err := tunnel.dialLocalProxyTargetsWithRetry("tcp", []string{badTarget, goodListener.Addr().String()}, nil, false, "")
 	if err != nil {
 		t.Fatalf("dialLocalProxyTargetsWithRetry returned error: %v", err)
 	}

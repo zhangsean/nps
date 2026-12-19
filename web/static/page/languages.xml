@@ -810,8 +810,8 @@
 		<en-US>such as 0.0.0.0</en-US>
 	</lang>
 	<lang id="info-suchasiplist">
-		<zh-CN>例如&#10;10.1.50.203:80&#10;10.1.50.202:80</zh-CN>
-		<en-US>such as&#10;10.1.50.203:80&#10;10.1.50.202:80</en-US>
+		<zh-CN>例如&#10;10.1.50.203:80&#10;https://10.1.50.203:9443</zh-CN>
+		<en-US>such as&#10;10.1.50.203:80&#10;https://10.1.50.203:9443</en-US>
 	</lang>
 	<lang id="info-suchaslocalpath">
 		<zh-CN>例如 /tmp</zh-CN>
@@ -830,8 +830,8 @@
 		<en-US>A lightweight, high-performance, powerful intranet reverse proxy server</en-US>
 	</lang>
 	<lang id="info-targethost">
-		<zh-CN>分行填写多个目标可实现负载均衡</zh-CN>
-		<en-US>Line break if load balancing</en-US>
+		<zh-CN>分行填写多个目标可实现负载均衡；https:// 前缀表示使用 HTTPS 访问后端（忽略后端证书校验）；目标以 / 结尾时转发路径会去掉 Location 前缀</zh-CN>
+		<en-US>Line break if load balancing; the https:// prefix enables HTTPS to the backend (backend certificate errors are ignored); a trailing / strips the Location prefix from the forwarded path</en-US>
 	</lang>
 	<lang id="info-targettunnel">
 		<zh-CN>代理到本地可以只填写端口号，只有TCP模式支持负载均衡</zh-CN>

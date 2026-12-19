@@ -304,7 +304,7 @@ func (s *TRPClient) handleChan(src net.Conn) {
 	lk.TargetHosts = formatTargetHosts(lk.Host, lk.TargetHosts)
 	//if Conn type is http, read the request and log
 	if lk.ConnType == "http" {
-		if targetConn, err := dialTargetsWithRetry(common.CONN_TCP, lk.TargetHosts, lk.Option.Timeout, lk.Option.RetryCount, lk.Option.RetryInterval); err != nil {
+		if targetConn, err := dialTargetsWithRetryMode(common.CONN_TCP, lk.TargetHosts, lk.Option.Timeout, lk.Option.RetryCount, lk.Option.RetryInterval, true, lk.TargetServerName); err != nil {
 			logs.Warn("connect to %s error %s", lk.Host, err.Error())
 			src.Close()
 		} else {
@@ -337,7 +337,7 @@ func (s *TRPClient) handleChan(src net.Conn) {
 		s.handleUdp(src)
 	}
 	//connect to target if conn type is tcp or udp
-	if targetConn, err := dialTargetsWithRetry(lk.ConnType, lk.TargetHosts, lk.Option.Timeout, lk.Option.RetryCount, lk.Option.RetryInterval); err != nil {
+	if targetConn, err := dialTargetsWithRetryMode(lk.ConnType, lk.TargetHosts, lk.Option.Timeout, lk.Option.RetryCount, lk.Option.RetryInterval, lk.TargetTLS, lk.TargetServerName); err != nil {
 		if _, ok := conn.TargetFastFailRetryAfter(err); ok {
 			logs.Trace("connect to %s fast-failed while target is temporarily isolated", lk.Host)
 		} else {
@@ -355,6 +355,10 @@ func dialTargetWithRetry(connType string, targetHost string, timeout time.Durati
 }
 
 func dialTargetsWithRetry(connType string, targetHosts []string, timeout time.Duration, retryCount int, retryInterval time.Duration) (targetConn net.Conn, err error) {
+	return dialTargetsWithRetryMode(connType, targetHosts, timeout, retryCount, retryInterval, false, "")
+}
+
+func dialTargetsWithRetryMode(connType string, targetHosts []string, timeout time.Duration, retryCount int, retryInterval time.Duration, targetTLS bool, serverName string) (targetConn net.Conn, err error) {
 	targetHosts = formatTargetHosts("", targetHosts)
 	if len(targetHosts) == 0 {
 		return nil, net.InvalidAddrError("empty target host")
@@ -378,7 +382,7 @@ func dialTargetsWithRetry(connType string, targetHosts []string, timeout time.Du
 			logs.Trace("target connect fast-failed, conn type %s, target %s, temporarily isolated, try next target", connType, targetHost)
 			continue
 		}
-		targetConn, err = net.DialTimeout(connType, targetHost, timeout)
+		targetConn, err = common.DialTarget(connType, targetHost, timeout, targetTLS, serverName)
 		if openErr := targetConnectCircuit.AfterDial(permit, err); openErr != nil {
 			logs.Warn("target temporarily isolated, conn type %s, target %s, isolated for %s after repeated connect failures, error %s", connType, targetHost, openErr.RetryAfter.Round(time.Millisecond), err.Error())
 		}

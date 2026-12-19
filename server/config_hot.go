@@ -42,6 +42,7 @@ var hotConfigKeys = map[string]struct{}{
 	"disconnect_timeout":                {},
 	"global_black_ip_list":              {},
 	"http_add_origin_header":            {},
+	"http_trust_forwarded_proto":        {},
 	"ip_location":                       {},
 	"ip_location_api":                   {},
 	"ip_location_api_cooldown_minutes":  {},
@@ -110,6 +111,7 @@ var booleanHotConfigKeys = map[string]struct{}{
 	"allow_user_login":           {},
 	"allow_user_register":        {},
 	"http_add_origin_header":     {},
+	"http_trust_forwarded_proto": {},
 	"ip_location":                {},
 	"open_captcha":               {},
 }

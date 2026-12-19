@@ -23,6 +23,7 @@ import (
 	"ehang.io/nps/lib/conn"
 	"ehang.io/nps/lib/file"
 	"ehang.io/nps/server/connection"
+	"github.com/astaxie/beego"
 	"github.com/astaxie/beego/logs"
 )
 
@@ -142,7 +143,7 @@ func (s *httpServer) handleTunneling(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 自动 http 301 https
-	if host.AutoHttps && r.TLS == nil {
+	if host.AutoHttps && r.URL.Scheme != "https" {
 		http.Redirect(w, r, "https://"+r.Host+r.RequestURI, http.StatusMovedPermanently)
 		return
 	}
@@ -167,10 +168,13 @@ func (s *httpServer) handleTunneling(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *httpServer) handleHttp(c *conn.Conn, r *http.Request) {
+	transportScheme := "http"
+	if r.TLS != nil {
+		transportScheme = "https"
+	}
 	var (
 		host         *file.Host
 		err          error
-		scheme       = r.URL.Scheme
 		isReset      bool
 		remoteAddr   string
 		accessLog    *httpAccessLogRecord
@@ -307,7 +311,7 @@ reset:
 		if err != nil {
 			break
 		}
-		r.URL.Scheme = scheme
+		r.URL.Scheme = resolveRequestScheme(r, transportScheme)
 		//What happened ，Why one character less???
 		r.Method = resetReqMethod(r.Method)
 		hostTmp, hostErr = file.GetDb().GetInfoByHost(r.Host, r)
@@ -370,7 +374,18 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 	accessLog.SetTarget(targetAddr)
 	logs.Trace("Request: %s %s://%s%s, remote addr %s, remote target %s", r.Method, r.URL.Scheme, r.Host, r.URL.Path, c.RemoteAddr().String(), targetAddr)
 
+	if common.TargetStripsLocationPrefix(targetAddr) && host.Location != "" && host.Location != "/" {
+		rewritten, buildErr := buildProxyHTTPRequestBytesWithLocationStrip(r, host.Location)
+		if buildErr != nil {
+			return false, false, httpAccessLogPhaseRequestBuild, targetAddr, buildErr
+		}
+		requestBytes = rewritten
+		accessLog.SetRequestBytes(int64(len(requestBytes)))
+	}
+
 	lk := conn.NewLink("http", targetAddr, host.Client.Cnf.Crypt, host.Client.Cnf.Compress, r.RemoteAddr, host.Target.LocalProxy)
+	lk.TargetTLS = true
+	lk.TargetServerName = common.HostWithoutPort(r.Host)
 	lk.SetTargetHosts(targetHosts)
 	lk.SetTargetConnectRetryHook(accessLog.TargetConnectRetryHook("local_proxy"))
 	targetConnectStart := time.Now()
@@ -531,7 +546,24 @@ func (s *httpServer) upstreamDisconnectRetryInterval() time.Duration {
 }
 
 func buildProxyHTTPRequestBytes(r *http.Request) ([]byte, error) {
+	return writeProxyHTTPRequestBytes(cloneProxyHTTPRequest(r))
+}
+
+// buildProxyHTTPRequestBytesWithLocationStrip forwards the request after
+// removing the matched Location prefix, mirroring nginx proxy_pass with a
+// trailing slash in the upstream URL.
+func buildProxyHTTPRequestBytesWithLocationStrip(r *http.Request, location string) ([]byte, error) {
 	upstreamRequest := cloneProxyHTTPRequest(r)
+	if upstreamRequest.URL != nil {
+		if rewritten, ok := common.StripLocationPrefix(upstreamRequest.URL.Path, location); ok {
+			upstreamRequest.URL.Path = rewritten
+			upstreamRequest.URL.RawPath = ""
+		}
+	}
+	return writeProxyHTTPRequestBytes(upstreamRequest)
+}
+
+func writeProxyHTTPRequestBytes(upstreamRequest *http.Request) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := upstreamRequest.Write(&buf); err != nil {
 		return nil, err
@@ -554,6 +586,10 @@ var hopByHopRequestHeaders = []string{
 func cloneProxyHTTPRequest(r *http.Request) *http.Request {
 	upstreamRequest := new(http.Request)
 	*upstreamRequest = *r
+	if r.URL != nil {
+		urlCopy := *r.URL
+		upstreamRequest.URL = &urlCopy
+	}
 	upstreamRequest.Header = r.Header.Clone()
 	forwardTrailers := headerValuesContainToken(upstreamRequest.Header.Values("Te"), "trailers")
 	removeHopByHopRequestHeaders(upstreamRequest.Header)
@@ -741,11 +777,38 @@ func upstreamHTTPErrorStatusCode(err error) int {
 	return http.StatusBadGateway
 }
 
+func trustForwardedProto() bool {
+	enabled, err := beego.AppConfig.Bool("http_trust_forwarded_proto")
+	return err == nil && enabled
+}
+
+// resolveRequestScheme returns the effective external scheme for a request.
+// TLS connections are always https; for a plain HTTP listener behind an SLB
+// or nginx that terminates TLS, enable http_trust_forwarded_proto so the
+// X-Forwarded-Proto header is honored for host scheme matching, access logs
+// and AutoHttps redirect decisions.
+func resolveRequestScheme(r *http.Request, transportScheme string) string {
+	if transportScheme == "https" {
+		return "https"
+	}
+	if r == nil || !trustForwardedProto() {
+		return transportScheme
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if i := strings.IndexByte(proto, ','); i >= 0 {
+		proto = proto[:i]
+	}
+	if strings.EqualFold(strings.TrimSpace(proto), "https") {
+		return "https"
+	}
+	return transportScheme
+}
+
 func (s *httpServer) NewServer(port int, scheme string) *http.Server {
 	return &http.Server{
 		Addr: ":" + strconv.Itoa(port),
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.URL.Scheme = scheme
+			r.URL.Scheme = resolveRequestScheme(r, scheme)
 			s.handleTunneling(w, r)
 		}),
 		// Disable HTTP/2.
@@ -774,7 +837,7 @@ func (s *httpServer) NewServerWithTls(port int, scheme string, l net.Listener, c
 	s2 := &http.Server{
 		Addr: ":" + strconv.Itoa(port),
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.URL.Scheme = scheme
+			r.URL.Scheme = resolveRequestScheme(r, scheme)
 			s.handleTunneling(w, r)
 		}),
 		// Disable HTTP/2.
@@ -782,5 +845,21 @@ func (s *httpServer) NewServerWithTls(port int, scheme string, l net.Listener, c
 		TLSConfig:    config,
 	}
 
+	return s2.ServeTLS(l, "", "")
+}
+
+// NewServerWithTLSConfig starts an HTTPS listener with a caller supplied TLS
+// configuration (for example a certificate provider that reloads on renewal).
+func (s *httpServer) NewServerWithTLSConfig(scheme string, l net.Listener, config *tls.Config) error {
+	s2 := &http.Server{
+		Addr: ":0",
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.URL.Scheme = resolveRequestScheme(r, scheme)
+			s.handleTunneling(w, r)
+		}),
+		// Disable HTTP/2.
+		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
+		TLSConfig:    config,
+	}
 	return s2.ServeTLS(l, "", "")
 }

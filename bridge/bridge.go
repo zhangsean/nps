@@ -506,7 +506,7 @@ func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (ta
 	runtimeConfig := s.RuntimeConfig()
 	//if the proxy type is local
 	if link.LocalProxy {
-		target, err = s.dialLocalProxyTargetsWithRetry(link.ConnType, linkTargetHosts(link), link.TargetConnectRetryHook)
+		target, err = s.dialLocalProxyTargetsWithRetry(link.ConnType, linkTargetHosts(link), link.TargetConnectRetryHook, link.TargetTLS, link.TargetServerName)
 		return
 	}
 	if v, ok := s.Client.Load(clientId); ok {
@@ -556,10 +556,10 @@ func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (ta
 }
 
 func (s *Bridge) dialLocalProxyTargetWithRetry(connType string, targetHost string, retryHook conn.TargetConnectRetryHook) (target net.Conn, err error) {
-	return s.dialLocalProxyTargetsWithRetry(connType, []string{targetHost}, retryHook)
+	return s.dialLocalProxyTargetsWithRetry(connType, []string{targetHost}, retryHook, false, "")
 }
 
-func (s *Bridge) dialLocalProxyTargetsWithRetry(connType string, targetHosts []string, retryHook conn.TargetConnectRetryHook) (target net.Conn, err error) {
+func (s *Bridge) dialLocalProxyTargetsWithRetry(connType string, targetHosts []string, retryHook conn.TargetConnectRetryHook, targetTLS bool, targetServerName string) (target net.Conn, err error) {
 	connType = localProxyTargetConnType(connType)
 	targetHosts = normalizeTargetHosts("", targetHosts)
 	if len(targetHosts) == 0 {
@@ -586,7 +586,7 @@ func (s *Bridge) dialLocalProxyTargetsWithRetry(connType string, targetHosts []s
 			logs.Trace("local proxy target connect fast-failed, conn type %s, target %s, temporarily isolated, try next target", connType, targetHost)
 			continue
 		}
-		target, err = net.DialTimeout(connType, targetHost, runtimeConfig.TargetConnectTimeout)
+		target, err = common.DialTarget(connType, targetHost, runtimeConfig.TargetConnectTimeout, targetTLS, targetServerName)
 		if openErr := circuitBreaker.AfterDial(permit, err); openErr != nil {
 			logs.Warn("local proxy target temporarily isolated, conn type %s, target %s, isolated for %s after repeated connect failures, error %s", connType, targetHost, openErr.RetryAfter.Round(time.Millisecond), err.Error())
 		}
