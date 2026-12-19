@@ -324,7 +324,7 @@ func dealClientData() {
 		if vv, ok := Bridge.Client.Load(v.Id); ok {
 			v.IsConnect = true
 			v.LastOnlineTime = time.Now().Format("2006-01-02 15:04:05")
-			v.Version = vv.(*bridge.Client).Version
+			v.Version = vv.(*bridge.Client).GetVersion()
 			v.LastConnectTime = time.Now().Unix() // 记录客户端存活时间
 		} else if v.Id == 1 {
 			if allowLocalProxy, _ := beego.AppConfig.Bool("allow_local_proxy"); allowLocalProxy {

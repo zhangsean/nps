@@ -42,8 +42,8 @@ type TRPClient struct {
 	lastCip        string
 	p2pAddr        map[string]string
 	tunnel         *nps_mux.Mux
+	tunnelMu       sync.RWMutex
 	signal         *conn.Conn
-	ticker         *time.Ticker
 	closeCh        chan struct{}
 	cnf            *config.Config
 	disconnectTime int
@@ -215,6 +215,10 @@ func (s *TRPClient) handleMain() {
 			break
 		}
 		switch flags {
+		case common.RES_CLOSE:
+			logs.Warn("Server requested client close, end this service and reconnect")
+			s.Close()
+			return
 		case common.NEW_UDP_CONN:
 			//read server udp addr and password
 			if lAddr, err := s.signal.GetShortLenContent(); err != nil {
@@ -278,11 +282,13 @@ func (s *TRPClient) newChan() {
 	tunnel, err := NewConn(s.bridgeConnType, s.vKey, s.svrAddr, common.WORK_CHAN, s.proxyUrl)
 	if err != nil {
 		logs.Error("connect to ", s.svrAddr, "error:", err)
+		s.Close()
 		return
 	}
-	s.tunnel = nps_mux.NewMux(tunnel.Conn, s.bridgeConnType, s.disconnectTime)
+	tunnelMux := nps_mux.NewMux(tunnel.Conn, s.bridgeConnType, s.disconnectTime)
+	s.setTunnel(tunnelMux)
 	for {
-		src, err := s.tunnel.Accept()
+		src, err := tunnelMux.Accept()
 		if err != nil {
 			logs.Warn(err)
 			s.Close()
@@ -290,6 +296,19 @@ func (s *TRPClient) newChan() {
 		}
 		go s.handleChan(src)
 	}
+}
+
+func (s *TRPClient) setTunnel(tunnel *nps_mux.Mux) {
+	s.tunnelMu.Lock()
+	s.tunnel = tunnel
+	s.tunnelMu.Unlock()
+}
+
+func (s *TRPClient) getTunnel() *nps_mux.Mux {
+	s.tunnelMu.RLock()
+	tunnel := s.tunnel
+	s.tunnelMu.RUnlock()
+	return tunnel
 }
 
 func (s *TRPClient) handleChan(src net.Conn) {
@@ -502,15 +521,17 @@ func (s *TRPClient) handleUdp(serverConn net.Conn) {
 
 // Whether the monitor channel is closed
 func (s *TRPClient) ping() {
-	s.ticker = time.NewTicker(time.Second * 5)
-loop:
+	ticker := time.NewTicker(time.Second * 5)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-s.ticker.C:
-			if s.tunnel != nil && s.tunnel.IsClose {
+		case <-ticker.C:
+			if tunnel := s.getTunnel(); tunnel != nil && tunnel.IsClose {
 				s.Close()
-				break loop
+				return
 			}
+		case <-s.closeCh:
+			return
 		}
 	}
 }
@@ -522,14 +543,11 @@ func (s *TRPClient) Close() {
 func (s *TRPClient) closing() {
 	CloseClient = true
 	NowStatus = 0
-	if s.tunnel != nil {
-		_ = s.tunnel.Close()
+	if tunnel := s.getTunnel(); tunnel != nil {
+		_ = tunnel.Close()
 	}
 	if s.signal != nil {
 		_ = s.signal.Close()
-	}
-	if s.ticker != nil {
-		s.ticker.Stop()
 	}
 	close(s.closeCh)
 }

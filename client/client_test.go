@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"ehang.io/nps/lib/common"
 	npsconn "ehang.io/nps/lib/conn"
 )
 
@@ -197,5 +198,54 @@ func TestExtractPublicCipResponseSkipsInvalidCandidates(t *testing.T) {
 	}
 	if got != "36.22.237.47" {
 		t.Fatalf("expected valid ip 36.22.237.47, got %q", got)
+	}
+}
+
+func TestHandleMainClosesOnServerCloseFlag(t *testing.T) {
+	serverSide, clientSide := net.Pipe()
+	defer clientSide.Close()
+
+	c := NewRPClient("127.0.0.1:1", "vkey", "tcp", "", nil, 60, "", "", 0)
+	c.signal = npsconn.NewConn(serverSide)
+
+	done := make(chan struct{})
+	go func() {
+		c.handleMain()
+		close(done)
+	}()
+	if _, err := clientSide.Write([]byte(common.RES_CLOSE)); err != nil {
+		t.Fatalf("write close flag failed: %v", err)
+	}
+	select {
+	case <-c.closeCh:
+	case <-time.After(time.Second):
+		t.Fatal("client did not close after receiving RES_CLOSE")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handleMain did not return after RES_CLOSE")
+	}
+}
+
+func TestNewChanFailureClosesClient(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen error: %v", err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+
+	serverSide, clientSide := net.Pipe()
+	defer clientSide.Close()
+
+	c := NewRPClient(addr, "vkey", "tcp", "", nil, 60, "", "", 0)
+	c.signal = npsconn.NewConn(serverSide)
+	c.newChan()
+
+	select {
+	case <-c.closeCh:
+	default:
+		t.Fatal("expected client to close when WORK_CHAN connection fails")
 	}
 }

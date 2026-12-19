@@ -38,6 +38,7 @@ const defaultLocalProxyTargetCircuitInitialOpenDuration = 5 * time.Second
 const defaultLocalProxyTargetCircuitMaxOpenDuration = 30 * time.Second
 
 var targetConnectRetrySleep = time.Sleep
+var clientSignalWatchInterval = 10 * time.Second
 
 type ClientDisconnectedError struct {
 	ClientID int
@@ -71,6 +72,7 @@ func newClientDisconnectedError(clientID int, cause error) error {
 }
 
 type Client struct {
+	mu        sync.Mutex
 	tunnel    *nps_mux.Mux
 	signal    *conn.Conn
 	file      *nps_mux.Mux
@@ -85,6 +87,86 @@ func NewClient(t, f *nps_mux.Mux, s *conn.Conn, vs string) *Client {
 		file:    f,
 		Version: vs,
 	}
+}
+
+func (c *Client) GetVersion() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Version
+}
+
+func (c *Client) setSignal(signal *conn.Conn, version string) (old *conn.Conn) {
+	c.mu.Lock()
+	old = c.signal
+	c.signal = signal
+	c.Version = version
+	c.retryTime = 0
+	c.mu.Unlock()
+	return old
+}
+
+func (c *Client) setTunnel(tunnel *nps_mux.Mux) (old *nps_mux.Mux) {
+	c.mu.Lock()
+	old = c.tunnel
+	c.tunnel = tunnel
+	c.retryTime = 0
+	c.mu.Unlock()
+	return old
+}
+
+func (c *Client) setFile(tunnel *nps_mux.Mux) (old *nps_mux.Mux) {
+	c.mu.Lock()
+	old = c.file
+	c.file = tunnel
+	c.retryTime = 0
+	c.mu.Unlock()
+	return old
+}
+
+func (c *Client) getSignal() *conn.Conn {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.signal
+}
+
+func (c *Client) getTunnel(modeFile bool) *nps_mux.Mux {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if modeFile {
+		return c.file
+	}
+	return c.tunnel
+}
+
+func (c *Client) isCurrentSignal(signal *conn.Conn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return signal != nil && c.signal == signal
+}
+
+func (c *Client) pingState() (ready bool, closed bool, retry int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.signal == nil || c.tunnel == nil {
+		c.retryTime++
+		return false, false, c.retryTime
+	}
+	c.retryTime = 0
+	return true, c.tunnel.IsClose, 0
+}
+
+func (c *Client) detach(signal *conn.Conn) (s *conn.Conn, t, f *nps_mux.Mux, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if signal != nil && c.signal != signal {
+		return nil, nil, nil, false
+	}
+	s, t, f = c.signal, c.tunnel, c.file
+	c.signal = nil
+	c.tunnel = nil
+	c.file = nil
+	c.retryTime = 0
+	return s, t, f, true
 }
 
 type Bridge struct {
@@ -105,6 +187,7 @@ type Bridge struct {
 	targetConnectRetryInterval time.Duration
 	localProxyTargetCircuit    *conn.TargetCircuitBreaker
 	runtimeConfigMu            sync.RWMutex
+	clientMu                   sync.Mutex
 }
 
 type RuntimeConfig struct {
@@ -267,6 +350,9 @@ func (s *Bridge) StartTunnel() error {
 
 // get health information form client
 func (s *Bridge) GetHealthFromClient(id int, c *conn.Conn) {
+	done := make(chan struct{})
+	defer close(done)
+	go s.watchClientSignal(id, c, done)
 	for {
 		if info, status, err := c.GetHealthInfo(); err != nil {
 			break
@@ -335,7 +421,27 @@ func (s *Bridge) GetHealthFromClient(id int, c *conn.Conn) {
 			})
 		}
 	}
-	s.DelClient(id)
+	s.removeClientIfSignal(id, c)
+}
+
+// watchClientSignal closes a signal connection once it is no longer the
+// registered connection for its clientId. This prevents orphaned signal/mux
+// connections from keeping a superseded client alive without reconnecting.
+func (s *Bridge) watchClientSignal(id int, c *conn.Conn, done <-chan struct{}) {
+	ticker := time.NewTicker(clientSignalWatchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			if !s.isCurrentSignal(id, c) {
+				logs.Info("clientId %d signal connection is no longer registered, closing stale connection", id)
+				_ = c.Close()
+				return
+			}
+		}
+	}
 }
 
 // 验证失败，返回错误验证flag，并且关闭连接
@@ -400,17 +506,106 @@ func (s *Bridge) cliProcess(c *conn.Conn) {
 }
 
 func (s *Bridge) DelClient(id int) {
-	if v, ok := s.Client.Load(id); ok {
-		if v.(*Client).signal != nil {
-			v.(*Client).signal.Close()
-		}
-		s.Client.Delete(id)
-		if file.GetDb().IsPubClient(id) {
-			return
-		}
+	s.removeClient(id, nil)
+}
+
+func (s *Bridge) removeClientIfSignal(id int, signal *conn.Conn) bool {
+	return s.removeClient(id, signal)
+}
+
+func (s *Bridge) isCurrentSignal(id int, signal *conn.Conn) bool {
+	v, ok := s.Client.Load(id)
+	if !ok {
+		return false
+	}
+	client, ok := v.(*Client)
+	if !ok {
+		return false
+	}
+	return client.isCurrentSignal(signal)
+}
+
+// removeClient deletes a client entry and closes its connections. When
+// expectedSignal is non-nil, the entry is removed only if that signal
+// connection is still the registered one, preventing an old connection's
+// cleanup from tearing down a newly reconnected client.
+func (s *Bridge) removeClient(id int, expectedSignal *conn.Conn) bool {
+	s.clientMu.Lock()
+	v, ok := s.Client.Load(id)
+	if !ok {
+		s.clientMu.Unlock()
+		return false
+	}
+	client, ok := v.(*Client)
+	if !ok {
+		s.clientMu.Unlock()
+		return false
+	}
+	signal, tunnel, fileTunnel, removed := client.detach(expectedSignal)
+	if !removed {
+		s.clientMu.Unlock()
+		return false
+	}
+	s.Client.Delete(id)
+	s.clientMu.Unlock()
+
+	if signal != nil {
+		_ = signal.Close()
+	}
+	if tunnel != nil {
+		go func() { _ = tunnel.Close() }()
+	}
+	if fileTunnel != nil {
+		go func() { _ = fileTunnel.Close() }()
+	}
+	if !file.GetDb().IsPubClient(id) {
 		if c, err := file.GetDb().GetClient(id); err == nil {
 			s.CloseClient <- c.Id
 		}
+	}
+	return true
+}
+
+func (s *Bridge) registerSignal(id int, c *conn.Conn, vs string) {
+	s.clientMu.Lock()
+	v, loaded := s.Client.LoadOrStore(id, NewClient(nil, nil, c, vs))
+	client := v.(*Client)
+	var oldSignal *conn.Conn
+	if loaded {
+		oldSignal = client.setSignal(c, vs)
+	}
+	s.clientMu.Unlock()
+	if loaded && oldSignal != nil && oldSignal != c {
+		logs.Info("clientId %d signal connection replaced, closing old signal", id)
+		_ = oldSignal.Close()
+	}
+}
+
+func (s *Bridge) registerTunnel(id int, tunnel *nps_mux.Mux, vs string) {
+	s.clientMu.Lock()
+	v, loaded := s.Client.LoadOrStore(id, NewClient(tunnel, nil, nil, vs))
+	var oldTunnel *nps_mux.Mux
+	if loaded {
+		oldTunnel = v.(*Client).setTunnel(tunnel)
+	}
+	s.clientMu.Unlock()
+	if loaded && oldTunnel != nil && oldTunnel != tunnel {
+		logs.Info("clientId %d tunnel connection replaced, closing old tunnel", id)
+		go func() { _ = oldTunnel.Close() }()
+	}
+}
+
+func (s *Bridge) registerFileTunnel(id int, tunnel *nps_mux.Mux, vs string) {
+	s.clientMu.Lock()
+	v, loaded := s.Client.LoadOrStore(id, NewClient(nil, tunnel, nil, vs))
+	var oldTunnel *nps_mux.Mux
+	if loaded {
+		oldTunnel = v.(*Client).setFile(tunnel)
+	}
+	s.clientMu.Unlock()
+	if loaded && oldTunnel != nil && oldTunnel != tunnel {
+		logs.Info("clientId %d file tunnel connection replaced, closing old file tunnel", id)
+		go func() { _ = oldTunnel.Close() }()
 	}
 }
 
@@ -430,21 +625,13 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 			_ = tcpConn.SetKeepAlivePeriod(5 * time.Second)
 		}
 		//the vKey connect by another ,close the client of before
-		if v, ok := s.Client.LoadOrStore(id, NewClient(nil, nil, c, vs)); ok {
-			if v.(*Client).signal != nil {
-				v.(*Client).signal.WriteClose()
-			}
-			v.(*Client).signal = c
-			v.(*Client).Version = vs
-		}
+		s.registerSignal(id, c, vs)
 		file.GetDb().SetClientAddr(id, common.GetIpByAddr(c.Conn.RemoteAddr().String()))
 		go s.GetHealthFromClient(id, c)
 		logs.Info("clientId %d connection succeeded, address:%s ", id, c.Conn.RemoteAddr())
 	case common.WORK_CHAN:
 		muxConn := nps_mux.NewMux(c.Conn, s.tunnelType, s.RuntimeConfig().DisconnectTime)
-		if v, ok := s.Client.LoadOrStore(id, NewClient(muxConn, nil, nil, vs)); ok {
-			v.(*Client).tunnel = muxConn
-		}
+		s.registerTunnel(id, muxConn, vs)
 	case common.WORK_CONFIG:
 		client, err := file.GetDb().GetClient(id)
 		if err != nil || (!isPub && !client.ConfigConnAllow) {
@@ -463,9 +650,7 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 		}
 	case common.WORK_FILE:
 		muxConn := nps_mux.NewMux(c.Conn, s.tunnelType, s.RuntimeConfig().DisconnectTime)
-		if v, ok := s.Client.LoadOrStore(id, NewClient(nil, muxConn, nil, vs)); ok {
-			v.(*Client).file = muxConn
-		}
+		s.registerFileTunnel(id, muxConn, vs)
 	case common.WORK_P2P:
 		//read md5 secret
 		if b, err := c.GetShortContent(32); err != nil {
@@ -476,15 +661,20 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 			if v, ok := s.Client.Load(t.Client.Id); !ok {
 				return
 			} else {
+				signal := v.(*Client).getSignal()
+				if signal == nil {
+					logs.Warn("send udp addr error, client signal is unavailable")
+					return
+				}
 				//向密钥对应的客户端发送与服务端udp建立连接信息，地址，密钥
-				_, err = v.(*Client).signal.Write([]byte(common.NEW_UDP_CONN))
+				_, err = signal.Write([]byte(common.NEW_UDP_CONN))
 				if err != nil {
 					logs.Warn("send udp addr error")
 					return
 				}
 				svrAddr := beego.AppConfig.String("p2p_ip") + ":" + beego.AppConfig.String("p2p_port")
-				v.(*Client).signal.WriteLenContent([]byte(svrAddr))
-				v.(*Client).signal.WriteLenContent(b)
+				signal.WriteLenContent([]byte(svrAddr))
+				signal.WriteLenContent(b)
 				//向该请求者发送建立连接请求,服务器地址
 				c.WriteLenContent([]byte(svrAddr))
 			}
@@ -522,13 +712,19 @@ func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (ta
 			}
 		}
 		var tunnel *nps_mux.Mux
+		client := v.(*Client)
 		if t != nil && t.Mode == "file" {
-			tunnel = v.(*Client).file
+			tunnel = client.getTunnel(true)
 		} else {
-			tunnel = v.(*Client).tunnel
+			tunnel = client.getTunnel(false)
 		}
 		if tunnel == nil {
 			err = newClientDisconnectedError(clientId, errors.New("client tunnel is unavailable"))
+			return
+		}
+		if tunnel.IsClose {
+			s.DelClient(clientId)
+			err = newClientDisconnectedError(clientId, errors.New("client tunnel is closed"))
 			return
 		}
 		if target, err = tunnel.NewConnWithTimeout(runtimeConfig.ClientConnectTimeout); err != nil {
@@ -681,16 +877,23 @@ func (s *Bridge) ping() {
 		case <-ticker.C:
 			arr := make([]int, 0)
 			s.Client.Range(func(key, value interface{}) bool {
-				v := value.(*Client)
-				if v.tunnel == nil || v.signal == nil {
-					v.retryTime += 1
-					if v.retryTime >= 3 {
-						arr = append(arr, key.(int))
+				id, ok := key.(int)
+				if !ok {
+					return true
+				}
+				v, ok := value.(*Client)
+				if !ok {
+					return true
+				}
+				ready, closed, retryTime := v.pingState()
+				if !ready {
+					if retryTime >= 3 {
+						arr = append(arr, id)
 					}
 					return true
 				}
-				if v.tunnel.IsClose {
-					arr = append(arr, key.(int))
+				if closed {
+					arr = append(arr, id)
 				}
 				return true
 			})

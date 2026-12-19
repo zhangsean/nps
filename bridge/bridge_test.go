@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"ehang.io/nps/lib/conn"
+	"ehang.io/nps/lib/nps_mux"
 )
 
 func TestSendLinkInfoReportsDisconnectedClient(t *testing.T) {
@@ -273,5 +274,117 @@ func TestLocalProxyTargetConnType(t *testing.T) {
 				t.Fatalf("unexpected conn type %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRegisterSignalClosesOldSignal(t *testing.T) {
+	b := NewTunnel(0, "tcp", false, &sync.Map{}, 60, 1, 1, 0, 0)
+
+	oldServer, oldPeer := net.Pipe()
+	defer oldPeer.Close()
+	oldSignal := conn.NewConn(oldServer)
+	b.registerSignal(7, oldSignal, "old")
+
+	newServer, newPeer := net.Pipe()
+	defer newPeer.Close()
+	newSignal := conn.NewConn(newServer)
+	b.registerSignal(7, newSignal, "new")
+
+	if !b.isCurrentSignal(7, newSignal) {
+		t.Fatal("expected new signal to be current")
+	}
+	if b.isCurrentSignal(7, oldSignal) {
+		t.Fatal("old signal must not be current after replacement")
+	}
+	v, ok := b.Client.Load(7)
+	if !ok {
+		t.Fatal("client entry missing after signal replacement")
+	}
+	if got := v.(*Client).GetVersion(); got != "new" {
+		t.Fatalf("version = %q, want new", got)
+	}
+
+	_ = oldPeer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := oldPeer.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected old signal connection to be closed")
+	}
+}
+
+func TestOldHealthCleanupDoesNotRemoveReplacedClient(t *testing.T) {
+	b := NewTunnel(0, "tcp", false, &sync.Map{}, 60, 1, 1, 0, 0)
+
+	oldServer, oldPeer := net.Pipe()
+	defer oldPeer.Close()
+	oldSignal := conn.NewConn(oldServer)
+	b.registerSignal(9, oldSignal, "v1")
+	oldDone := make(chan struct{})
+	go func() {
+		b.GetHealthFromClient(9, oldSignal)
+		close(oldDone)
+	}()
+	time.Sleep(10 * time.Millisecond)
+
+	newServer, newPeer := net.Pipe()
+	defer newPeer.Close()
+	newSignal := conn.NewConn(newServer)
+	b.registerSignal(9, newSignal, "v2")
+
+	select {
+	case <-oldDone:
+	case <-time.After(time.Second):
+		t.Fatal("old health loop did not exit after signal replacement")
+	}
+	if _, ok := b.Client.Load(9); !ok {
+		t.Fatal("old signal cleanup removed the new client entry")
+	}
+	if !b.isCurrentSignal(9, newSignal) {
+		t.Fatal("new signal is no longer registered")
+	}
+}
+
+func TestWatchClientSignalClosesUnregisteredSignal(t *testing.T) {
+	oldInterval := clientSignalWatchInterval
+	clientSignalWatchInterval = 10 * time.Millisecond
+	defer func() { clientSignalWatchInterval = oldInterval }()
+
+	b := NewTunnel(0, "tcp", false, &sync.Map{}, 60, 1, 1, 0, 0)
+	server, peer := net.Pipe()
+	defer peer.Close()
+	signal := conn.NewConn(server)
+	b.registerSignal(11, signal, "v1")
+
+	done := make(chan struct{})
+	go func() {
+		b.GetHealthFromClient(11, signal)
+		close(done)
+	}()
+
+	// Simulate the client entry being lost while the signal TCP connection
+	// still appears alive.
+	b.Client.Delete(11)
+
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected stale signal connection to be closed")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("health loop did not exit after stale signal was closed")
+	}
+}
+
+func TestClientPingStateResetsRetryTime(t *testing.T) {
+	c := NewClient(nil, nil, conn.NewConn(nil), "v")
+	for i := 1; i <= 2; i++ {
+		ready, closed, retry := c.pingState()
+		if ready || closed || retry != i {
+			t.Fatalf("pingState() = ready:%v closed:%v retry:%d, want false,false,%d", ready, closed, retry, i)
+		}
+	}
+	c.setTunnel(&nps_mux.Mux{})
+	ready, closed, retry := c.pingState()
+	if !ready || closed || retry != 0 {
+		t.Fatalf("pingState() after tunnel restored = ready:%v closed:%v retry:%d, want true,false,0", ready, closed, retry)
 	}
 }
