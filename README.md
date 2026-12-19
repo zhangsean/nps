@@ -25,6 +25,12 @@ https://natnps.com/
 
 
 ## 更新日志
+- 2026-12-19  v0.27.36
+  - **新增**：支持 nps 统一接管 HTTPS 证书：配置 `https_just_proxy=false` 与 `https_default_cert_file`/`https_default_key_file` 后，未单独上传证书的域名由 nps 使用全局证书（如通配符证书）终止 TLS；域名单独上传的证书仍优先；证书文件更新后按修改时间和大小自动重载，无需重启；默认证书缺失或非法时自动回退到原有 TLS 透传。
+  - **新增**：域名转发目标支持 `http://` / `https://` 前缀，可在同一域名下混合配置 HTTP 与 HTTPS 后端；转发到 `https://` 后端时自动以 TLS 连接并忽略后端证书校验（自签、过期、域名不匹配均可正常访问），目标为 IP 时使用前端域名作为 SNI；本地代理、npc 客户端模式及 WebSocket 代理均支持（远程 npc 需同步升级）。目标健康检查同样支持 `https://` 并忽略证书校验。
+  - **新增**：新增 `http_trust_forwarded_proto` 配置（默认 `false`），开启后信任前端 SLB/nginx 传入的 `X-Forwarded-Proto`，用于前端终止 TLS 后以 HTTP 转发到 nps 的场景，使 `Scheme=https` 的域名匹配、访问日志 scheme 及 `AutoHttps` 判断按 HTTPS 处理。
+  - **新增**：类似 nginx `proxy_pass` 尾斜杠规则的路径重写：域名目标地址以 `/` 结尾时，转发给后端的路径会去掉命中的 `Location` 前缀并保留查询参数；未以 `/` 结尾则保持原路径透传；HTTP 与 WebSocket 代理均支持（例如 Location 为 `/app/`、目标为 `http://127.0.0.1:8080/` 时，`/app/foo?x=1` 转发为 `/foo?x=1`）。
+
 - 2026-11-26  v0.27.35
   - **新增**：HTTP 代理（`mode=httpProxy`）和 SOCKS5 代理（`mode=socks5`）隧道支持单独配置代理认证用户名和密码——Web 管理端新增/编辑隧道时可直接填写「代理认证用户名/密码」，客户端配置也可用 `auth_user`/`auth_password`。配置后仅接受该账号；未配置时继续沿用客户端级别的 `basic_username`/`basic_password`，SOCKS5 的 `multi_account` 多账号配置仍可用，优先级为隧道认证 > 多账号 > 客户端认证。
   - **修复**：HTTP 代理认证失败改为返回标准 `407 Proxy Authentication Required`（带 `Proxy-Authenticate`），且先校验认证再回 `200 Connection established`，修复浏览器通过 HTTPS（CONNECT）使用代理时认证不生效的问题；转发请求时不再把 `Proxy-Authorization` 请求头带给目标服务器。
