@@ -30,6 +30,7 @@ https://natnps.com/
   - **新增**：域名转发目标支持 `http://` / `https://` 前缀，可在同一域名下混合配置 HTTP 与 HTTPS 后端；转发到 `https://` 后端时自动以 TLS 连接并忽略后端证书校验（自签、过期、域名不匹配均可正常访问），目标为 IP 时使用前端域名作为 SNI；本地代理、npc 客户端模式及 WebSocket 代理均支持（远程 npc 需同步升级）。目标健康检查同样支持 `https://` 并忽略证书校验。
   - **新增**：新增 `http_trust_forwarded_proto` 配置（默认 `false`），开启后信任前端 SLB/nginx 传入的 `X-Forwarded-Proto`，用于前端终止 TLS 后以 HTTP 转发到 nps 的场景，使 `Scheme=https` 的域名匹配、访问日志 scheme 及 `AutoHttps` 判断按 HTTPS 处理。
   - **新增**：类似 nginx `proxy_pass` 尾斜杠规则的路径重写：域名目标地址以 `/` 结尾时，转发给后端的路径会去掉命中的 `Location` 前缀并保留查询参数；未以 `/` 结尾则保持原路径透传；HTTP 与 WebSocket 代理均支持（例如 Location 为 `/app/`、目标为 `http://127.0.0.1:8080/` 时，`/app/foo?x=1` 转发为 `/foo?x=1`）。
+  - **优化**：转发给后端的请求自动处理 `X-Forwarded-Proto`（HTTP、HTTPS 终止及 WebSocket 代理均生效）：nps 本地 TLS 连接强制设为 `https`，普通 HTTP 请求在缺少该头时按 `http` 补齐，上游 nginx/SLB 已传入的值保持不变，域名 `HeaderChange` 仍可覆盖；用于替代前端 nginx 的 `proxy_set_header X-Forwarded-Proto $scheme`。
 
 - 2026-11-26  v0.27.35
   - **新增**：HTTP 代理（`mode=httpProxy`）和 SOCKS5 代理（`mode=socks5`）隧道支持单独配置代理认证用户名和密码——Web 管理端新增/编辑隧道时可直接填写「代理认证用户名/密码」，客户端配置也可用 `auth_user`/`auth_password`。配置后仅接受该账号；未配置时继续沿用客户端级别的 `basic_username`/`basic_password`，SOCKS5 的 `multi_account` 多账号配置仍可用，优先级为隧道认证 > 多账号 > 客户端认证。

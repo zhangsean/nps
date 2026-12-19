@@ -104,6 +104,17 @@ func Getverifyval(vkey string) string {
 
 // Change headers and host of request
 func ChangeHostAndHeader(r *http.Request, host string, header string, addr string) {
+	if r.Header == nil {
+		r.Header = make(http.Header)
+	}
+	// Pass the effective request scheme to the backend (parity with nginx
+	// proxy_set_header X-Forwarded-Proto $scheme). Preserve an existing value
+	// coming from an upstream TLS-terminating proxy unless this connection
+	// itself is TLS.
+	if r.URL != nil && (r.URL.Scheme == "http" || r.URL.Scheme == "https") &&
+		(r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "") {
+		r.Header.Set("X-Forwarded-Proto", r.URL.Scheme)
+	}
 	if host != "" {
 		r.Host = host
 	}
