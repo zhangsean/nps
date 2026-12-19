@@ -25,6 +25,12 @@ https://natnps.com/
 
 
 ## 更新日志
+- 2026-12-20  v0.27.38
+  - **优化**：重构 NPS 桥接客户端连接生命周期管理：`bridge.Client` 的 `signal` / `tunnel` / `file` / 版本等字段加锁访问；同一 clientId 重新建立 `signal`、`tunnel` 或 `file` 连接时主动关闭旧连接，避免旧连接成为孤儿后继续响应 mux ping，导致 NPC 进程在线但服务端已丢失客户端注册的假死状态。
+  - **修复**：`GetHealthFromClient` 退出清理改为仅在当前 `signal` 仍归属该连接时删除 Client，旧连接清理不会再误删或关闭新重连的客户端；`Bridge.ping` 在连接恢复后重置重试计数；`SendLinkInfo` 发现 tunnel 已关闭时主动清理客户端并促使其重连；新增 signal 连接看门狗，发现连接不再是当前注册连接时自动关闭。
+  - **修复**：NPC 客户端支持处理服务端 `RES_CLOSE` 控制帧并主动关闭重连；修复 `WORK_CHAN` 连接失败后直接返回导致主连接在线但 tunnel 为空、永不重连的问题；对客户端 tunnel 读写加锁，并修复 ping 监控 goroutine 无法正常退出的泄漏。
+  - **测试**：新增 signal 替换关闭旧连接、旧健康检查清理不删除新客户端、孤儿 signal 看门狗关闭、ping 重试计数恢复、客户端 `RES_CLOSE` 处理及 WORK_CHAN 连接失败自动关闭等回归测试。
+
 - 2026-12-19  v0.27.37
   - **新增**：HTTP 域名代理（host 模式，含 NPS LocalProxy 和 npc 出口）增加上游 TCP/TLS 连接池复用，默认开启；复用连接前按配置发送 `HEAD`/`OPTIONS` 轻量探活请求并设置短响应头超时，探活超时、EOF/RST 或上游返回 `Connection: close` 时自动丢弃旧连接并新建连接，避免 POST 等业务请求复用到被 NAT 静默回收或公网断链的陈旧连接；复用连接在响应头阶段失败时按幂等规则自动换新连接重试（非幂等请求仍受 `response_header_retry_non_idempotent` 控制）。
   - **新增**：`nps.conf` 增加 `http_upstream_keepalive`、`http_upstream_keepalive_idle_timeout_seconds`、`http_upstream_keepalive_max_ttl_seconds`、`http_upstream_keepalive_max_idle_per_target`、`http_upstream_keepalive_probe_method`、`http_upstream_keepalive_probe_path`、`http_upstream_keepalive_probe_timeout_ms` 配置，并支持在全局参数页面热更新；通过连接复用减少上游 TCP/TLS 建连次数、NAT 连接数和 NAT CU 开销。
