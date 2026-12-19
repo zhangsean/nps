@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-const VERSION = "0.27.36"
+const VERSION = "0.27.37"
 
 // Compulsory minimum version, Minimum downward compatibility to this version
 func GetVersion() string {

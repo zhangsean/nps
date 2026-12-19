@@ -25,6 +25,12 @@ https://natnps.com/
 
 
 ## 更新日志
+- 2026-12-19  v0.27.37
+  - **新增**：HTTP 域名代理（host 模式，含 NPS LocalProxy 和 npc 出口）增加上游 TCP/TLS 连接池复用，默认开启；复用连接前按配置发送 `HEAD`/`OPTIONS` 轻量探活请求并设置短响应头超时，探活超时、EOF/RST 或上游返回 `Connection: close` 时自动丢弃旧连接并新建连接，避免 POST 等业务请求复用到被 NAT 静默回收或公网断链的陈旧连接；复用连接在响应头阶段失败时按幂等规则自动换新连接重试（非幂等请求仍受 `response_header_retry_non_idempotent` 控制）。
+  - **新增**：`nps.conf` 增加 `http_upstream_keepalive`、`http_upstream_keepalive_idle_timeout_seconds`、`http_upstream_keepalive_max_ttl_seconds`、`http_upstream_keepalive_max_idle_per_target`、`http_upstream_keepalive_probe_method`、`http_upstream_keepalive_probe_path`、`http_upstream_keepalive_probe_timeout_ms` 配置，并支持在全局参数页面热更新；通过连接复用减少上游 TCP/TLS 建连次数、NAT 连接数和 NAT CU 开销。
+  - **优化**：HTTP 访问日志新增 `upstream_conn`（`new`/`reused`）、`upstream_pool_event`、`upstream_probe`、`upstream_probe_method`、`upstream_probe_status`、`upstream_probe_ms`、`upstream_probe_error` 字段；探活失败、复用连接失败重试时同步输出运行日志，便于排查连接池命中率、探活耗时和失效重连情况。
+  - **修复**：npc HTTP 出口复用同一上游连接处理多个请求时在请求循环外保持统一 `bufio.Reader`，避免复用连接时丢失预读数据。
+
 - 2026-12-19  v0.27.36
   - **新增**：支持 nps 统一接管 HTTPS 证书：配置 `https_just_proxy=false` 与 `https_default_cert_file`/`https_default_key_file` 后，未单独上传证书的域名由 nps 使用全局证书（如通配符证书）终止 TLS；域名单独上传的证书仍优先；证书文件更新后按修改时间和大小自动重载，无需重启；默认证书缺失或非法时自动回退到原有 TLS 透传。
   - **新增**：域名转发目标支持 `http://` / `https://` 前缀，可在同一域名下混合配置 HTTP 与 HTTPS 后端；转发到 `https://` 后端时自动以 TLS 连接并忽略后端证书校验（自签、过期、域名不匹配均可正常访问），目标为 IP 时使用前端域名作为 SNI；本地代理、npc 客户端模式及 WebSocket 代理均支持（远程 npc 需同步升级）。目标健康检查同样支持 `https://` 并忽略证书校验。
