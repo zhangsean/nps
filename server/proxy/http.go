@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -329,6 +330,15 @@ reset:
 	}
 }
 
+type httpProxyAttemptResult struct {
+	ok         bool
+	retryable  bool
+	phase      string
+	targetAddr string
+	err        error
+	reused     bool
+}
+
 func (s *httpServer) proxyHTTPRequestWithRetry(c *conn.Conn, host *file.Host, r *http.Request, requestBytes []byte, accessLog *httpAccessLogRecord) bool {
 	attempts := s.upstreamDisconnectRetryAttempts()
 	if attempts < 1 {
@@ -336,28 +346,39 @@ func (s *httpServer) proxyHTTPRequestWithRetry(c *conn.Conn, host *file.Host, r 
 	}
 	retryInterval := s.upstreamDisconnectRetryInterval()
 	for attempt := 1; attempt <= attempts; attempt++ {
-		ok, retryable, phase, targetAddr, err := s.proxyHTTPRequestOnce(c, host, r, requestBytes, accessLog)
-		if ok {
+		result := s.proxyHTTPRequestOnce(c, host, r, requestBytes, accessLog)
+		if result.ok {
 			return true
 		}
-		if !retryable || attempt == attempts {
+		if !result.retryable || attempt == attempts {
+			if result.reused {
+				accessLog.SetUpstreamPoolEvent("reuse_failed")
+			}
 			finishedAttempts := attempt
-			if phase == httpAccessLogPhaseTargetConnect {
+			if result.phase == httpAccessLogPhaseTargetConnect {
 				finishedAttempts = attempts
 			}
-			s.finishHTTPUpstreamError(c, accessLog, phase, targetAddr, err, finishedAttempts)
+			s.finishHTTPUpstreamError(c, accessLog, result.phase, result.targetAddr, result.err, finishedAttempts)
 			return false
+		}
+		if result.reused {
+			accessLog.SetUpstreamPoolEvent("reuse_failed_retry")
+			errText := ""
+			if result.err != nil {
+				errText = result.err.Error()
+			}
+			logs.Info("http upstream reused connection failed, host=%q client_id=%d target=%q phase=%q attempt=%d/%d error=%q, retrying with new connection", accessLog.entry.Host, accessLog.entry.ClientID, result.targetAddr, result.phase, attempt, attempts, errText)
 		}
 		delay := randomHTTPUpstreamRetryDelay(retryInterval)
 		accessLog.WriteUpstreamRetry(conn.RetryInfo{
 			Source:   "local_proxy",
 			ConnType: common.CONN_TCP,
-			Target:   targetAddr,
+			Target:   result.targetAddr,
 			Attempt:  attempt,
 			Attempts: attempts,
 			Delay:    delay,
-			Error:    upstreamDisconnectedErrorText(phase, err),
-		}, phase)
+			Error:    upstreamDisconnectedErrorText(result.phase, result.err),
+		}, result.phase)
 		if delay > 0 {
 			time.Sleep(delay)
 		}
@@ -365,56 +386,111 @@ func (s *httpServer) proxyHTTPRequestWithRetry(c *conn.Conn, host *file.Host, r 
 	return false
 }
 
-func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http.Request, requestBytes []byte, accessLog *httpAccessLogRecord) (ok bool, retryable bool, phase string, targetAddr string, err error) {
+func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http.Request, requestBytes []byte, accessLog *httpAccessLogRecord) httpProxyAttemptResult {
 	targetHosts, err := host.Target.GetRoundRobinTargets()
 	if err != nil {
-		return false, false, httpAccessLogPhaseTargetConnect, "", err
+		return httpProxyAttemptResult{phase: httpAccessLogPhaseTargetConnect, err: err}
 	}
-	targetAddr = targetHosts[0]
+	targetAddr := targetHosts[0]
 	accessLog.SetTarget(targetAddr)
 	logs.Trace("Request: %s %s://%s%s, remote addr %s, remote target %s", r.Method, r.URL.Scheme, r.Host, r.URL.Path, c.RemoteAddr().String(), targetAddr)
 
 	if common.TargetStripsLocationPrefix(targetAddr) && host.Location != "" && host.Location != "/" {
 		rewritten, buildErr := buildProxyHTTPRequestBytesWithLocationStrip(r, host.Location)
 		if buildErr != nil {
-			return false, false, httpAccessLogPhaseRequestBuild, targetAddr, buildErr
+			return httpProxyAttemptResult{phase: httpAccessLogPhaseRequestBuild, targetAddr: targetAddr, err: buildErr}
 		}
 		requestBytes = rewritten
 		accessLog.SetRequestBytes(int64(len(requestBytes)))
 	}
 
-	lk := conn.NewLink("http", targetAddr, host.Client.Cnf.Crypt, host.Client.Cnf.Compress, r.RemoteAddr, host.Target.LocalProxy)
-	lk.TargetTLS = true
-	lk.TargetServerName = common.HostWithoutPort(r.Host)
-	lk.SetTargetHosts(targetHosts)
-	lk.SetTargetConnectRetryHook(accessLog.TargetConnectRetryHook("local_proxy"))
-	targetConnectStart := time.Now()
-	target, err := s.bridge.SendLinkInfo(host.Client.Id, lk, nil)
-	accessLog.AddPhaseDuration(httpAccessLogPhaseTargetConnect, time.Since(targetConnectStart))
-	if err != nil {
-		return false, false, httpAccessLogPhaseTargetConnect, targetAddr, err
+	poolCfg := GetHTTPUpstreamPoolConfig()
+	poolKey := makeHTTPUpstreamPoolKey(host, r, targetAddr)
+	var upstream *pooledHTTPUpstream
+	reused := false
+	defer func() {
+		if upstream != nil {
+			upstream.close()
+		}
+	}()
+
+	if poolCfg.Enabled {
+		ensureHTTPUpstreamPoolJanitor()
+		if candidate := defaultHTTPUpstreamPool.take(poolKey, poolCfg); candidate != nil {
+			if poolCfg.ProbeMethod == HTTPUpstreamProbeMethodNone {
+				upstream = candidate
+				reused = true
+				accessLog.SetUpstreamConn(true)
+			} else {
+				probeHost := strings.TrimSpace(r.Host)
+				if probeHost == "" && host != nil {
+					probeHost = host.Host
+				}
+				probeStart := time.Now()
+				probeResult := probeHTTPUpstream(candidate, poolCfg, probeHost)
+				probeDuration := time.Since(probeStart)
+				accessLog.SetUpstreamProbe(probeResult.Method, probeResult.StatusCode, probeDuration, probeResult.Err)
+				if probeResult.Reusable {
+					upstream = candidate
+					reused = true
+					accessLog.SetUpstreamConn(true)
+					logs.Trace("http upstream pool probe succeeded, host=%q target=%q method=%s status=%d probe_ms=%d", accessLog.entry.Host, targetAddr, probeResult.Method, probeResult.StatusCode, probeDuration.Milliseconds())
+				} else {
+					probeErr := probeResult.Err
+					if probeErr == nil {
+						probeErr = errors.New("upstream probe failed")
+					}
+					accessLog.SetUpstreamPoolEvent("probe_failed_reconnect")
+					logs.Info("http upstream pool probe failed, host=%q client_id=%d target=%q method=%s status=%d probe_ms=%d error=%q, reconnecting", accessLog.entry.Host, accessLog.entry.ClientID, targetAddr, probeResult.Method, probeResult.StatusCode, probeDuration.Milliseconds(), probeErr.Error())
+					candidate.close()
+				}
+			}
+		}
 	}
-	connClient := conn.GetConn(target, lk.Crypt, lk.Compress, host.Client.Rate, true)
-	defer connClient.Close()
+
+	if upstream == nil {
+		lk := conn.NewLink("http", targetAddr, host.Client.Cnf.Crypt, host.Client.Cnf.Compress, r.RemoteAddr, host.Target.LocalProxy)
+		lk.TargetTLS = true
+		lk.TargetServerName = common.HostWithoutPort(r.Host)
+		lk.SetTargetHosts(targetHosts)
+		lk.SetTargetConnectRetryHook(accessLog.TargetConnectRetryHook("local_proxy"))
+		targetConnectStart := time.Now()
+		target, err := s.bridge.SendLinkInfo(host.Client.Id, lk, nil)
+		accessLog.AddPhaseDuration(httpAccessLogPhaseTargetConnect, time.Since(targetConnectStart))
+		if err != nil {
+			return httpProxyAttemptResult{phase: httpAccessLogPhaseTargetConnect, targetAddr: targetAddr, err: err}
+		}
+		connClient := conn.GetConn(target, lk.Crypt, lk.Compress, host.Client.Rate, true)
+		upstream = &pooledHTTPUpstream{
+			key:        poolKey,
+			target:     target,
+			client:     connClient,
+			reader:     bufio.NewReader(connClient),
+			targetAddr: targetAddr,
+			createdAt:  time.Now(),
+			lastUsed:   time.Now(),
+		}
+		accessLog.SetUpstreamConn(false)
+	}
 
 	requestWriteStart := time.Now()
-	lenConn := conn.NewLenConn(connClient)
+	lenConn := conn.NewLenConn(upstream.client)
 	if _, err = lenConn.Write(requestBytes); err != nil {
 		accessLog.SetPhase(httpAccessLogPhaseRequestWrite)
 		accessLog.AddPhaseDuration(httpAccessLogPhaseRequestWrite, time.Since(requestWriteStart))
 		logs.Error("Request write error:", err)
-		return false, isRetryableUpstreamDisconnect(err), httpAccessLogPhaseRequestWrite, targetAddr, err
+		return httpProxyAttemptResult{retryable: isRetryableUpstreamDisconnect(err), phase: httpAccessLogPhaseRequestWrite, targetAddr: targetAddr, err: err, reused: reused}
 	}
 	accessLog.AddPhaseDuration(httpAccessLogPhaseRequestWrite, time.Since(requestWriteStart))
 
 	responseHeaderStart := time.Now()
 	upstreamResponseTimeout := UpstreamResponseTimeout()
 	if upstreamResponseTimeout > 0 {
-		_ = target.SetReadDeadline(time.Now().Add(upstreamResponseTimeout))
+		_ = upstream.target.SetReadDeadline(time.Now().Add(upstreamResponseTimeout))
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(connClient), r)
+	resp, err := readHTTPResponse(upstream.reader, r)
 	if upstreamResponseTimeout > 0 {
-		_ = target.SetReadDeadline(time.Time{})
+		_ = upstream.target.SetReadDeadline(time.Time{})
 	}
 	accessLog.AddPhaseDuration(httpAccessLogPhaseResponseHeader, time.Since(responseHeaderStart))
 	if err != nil || resp == nil {
@@ -422,7 +498,11 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 			err = io.ErrUnexpectedEOF
 		}
 		accessLog.SetPhase(httpAccessLogPhaseResponseHeader)
-		return false, isRetryableUpstreamDisconnect(err) && isResponseHeaderDisconnectRetryAllowed(host, r.Method), httpAccessLogPhaseResponseHeader, targetAddr, err
+		retryable := isRetryableUpstreamDisconnect(err) && isResponseHeaderDisconnectRetryAllowed(host, r.Method)
+		if reused && isHTTPTimeoutError(err) && isResponseHeaderDisconnectRetryAllowed(host, r.Method) {
+			retryable = true
+		}
+		return httpProxyAttemptResult{retryable: retryable, phase: httpAccessLogPhaseResponseHeader, targetAddr: targetAddr, err: err, reused: reused}
 	}
 	defer func() {
 		if resp.Body != nil {
@@ -439,13 +519,24 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 		accessLog.SetResponseBytes(int64(responseConn.Len))
 		accessLog.Finish("downstream response write failed after upstream status " + strconv.Itoa(resp.StatusCode) + ": " + err.Error())
 		logs.Error(err)
-		return false, false, httpAccessLogPhaseResponseWrite, targetAddr, err
+		return httpProxyAttemptResult{retryable: false, phase: httpAccessLogPhaseResponseWrite, targetAddr: targetAddr, err: err, reused: reused}
 	}
 	accessLog.SetPhase(httpAccessLogPhaseComplete)
 	accessLog.AddPhaseDuration(httpAccessLogPhaseResponseWrite, time.Since(responseWriteStart))
 	accessLog.SetResponseBytes(int64(responseConn.Len))
+	bodyCloseErr := error(nil)
+	if resp.Body != nil {
+		bodyCloseErr = resp.Body.Close()
+	}
+	if poolCfg.Enabled && bodyCloseErr == nil && httpResponseAllowsReuse(resp) {
+		upstream.lastUsed = time.Now()
+		defaultHTTPUpstreamPool.put(upstream, poolCfg)
+		upstream = nil
+	} else if poolCfg.Enabled {
+		accessLog.SetUpstreamPoolEvent("upstream_close")
+	}
 	accessLog.Finish("")
-	return true, false, httpAccessLogPhaseComplete, targetAddr, nil
+	return httpProxyAttemptResult{ok: true, phase: httpAccessLogPhaseComplete, targetAddr: targetAddr, reused: reused}
 }
 
 func (s *httpServer) finishHTTPUpstreamError(c *conn.Conn, accessLog *httpAccessLogRecord, phase string, targetAddr string, err error, attempts int) {
@@ -633,6 +724,8 @@ func isRetryableUpstreamDisconnect(err error) bool {
 		strings.Contains(lower, "unexpected eof") ||
 		strings.Contains(lower, "broken pipe") ||
 		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "connection aborted") ||
+		strings.Contains(lower, "connection was aborted") ||
 		strings.Contains(lower, "forcibly closed") ||
 		strings.Contains(lower, "use of closed network connection")
 }

@@ -314,8 +314,9 @@ func (s *TRPClient) handleChan(src net.Conn) {
 				srcConn.Close()
 				targetConn.Close()
 			}()
+			srcReader := bufio.NewReader(srcConn)
 			for {
-				if r, err := http.ReadRequest(bufio.NewReader(srcConn)); err != nil {
+				if r, err := http.ReadRequest(srcReader); err != nil {
 					logs.Error("http read error:", err.Error())
 					srcConn.Close()
 					targetConn.Close()

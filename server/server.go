@@ -177,6 +177,15 @@ func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 		if upstreamResponseTimeout < 0 {
 			upstreamResponseTimeout = 0
 		}
+		upstreamPoolConfig := proxy.DefaultHTTPUpstreamPoolConfig()
+		upstreamPoolConfig.Enabled = beego.AppConfig.DefaultBool("http_upstream_keepalive", upstreamPoolConfig.Enabled)
+		upstreamPoolConfig.IdleTimeout = time.Duration(beego.AppConfig.DefaultInt("http_upstream_keepalive_idle_timeout_seconds", int(upstreamPoolConfig.IdleTimeout/time.Second))) * time.Second
+		upstreamPoolConfig.MaxTTL = time.Duration(beego.AppConfig.DefaultInt("http_upstream_keepalive_max_ttl_seconds", int(upstreamPoolConfig.MaxTTL/time.Second))) * time.Second
+		upstreamPoolConfig.MaxIdlePerTarget = beego.AppConfig.DefaultInt("http_upstream_keepalive_max_idle_per_target", upstreamPoolConfig.MaxIdlePerTarget)
+		upstreamPoolConfig.ProbeMethod = beego.AppConfig.DefaultString("http_upstream_keepalive_probe_method", upstreamPoolConfig.ProbeMethod)
+		upstreamPoolConfig.ProbePath = beego.AppConfig.DefaultString("http_upstream_keepalive_probe_path", upstreamPoolConfig.ProbePath)
+		upstreamPoolConfig.ProbeTimeout = time.Duration(beego.AppConfig.DefaultInt("http_upstream_keepalive_probe_timeout_ms", int(upstreamPoolConfig.ProbeTimeout/time.Millisecond))) * time.Millisecond
+		proxy.SetHTTPUpstreamPoolConfig(upstreamPoolConfig)
 		service = proxy.NewHttp(Bridge, c, httpPort, httpsPort, useCache, cacheLen, addOrigin, upstreamResponseTimeout)
 	}
 	return service

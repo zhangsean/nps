@@ -16,7 +16,7 @@ public_vkey|客户端以配置文件模式启动时的密钥，设置为空表�
 ip_limit|是否限制ip访问，true或false或忽略
 flow_store_interval|服务端流量数据持久化间隔，单位分钟，忽略表示不持久化
 log_level|日志输出级别
-http_access_log_path|HTTP/HTTPS 代理访问日志文件路径，输出 JSON Lines，包含时间戳、请求方法、URL、响应状态码、请求/响应字节数和处理耗时；异常、错误响应和 LocalProxy 目标连接重试事件会额外输出 `phase`、`slowest_phase` 和阶段耗时字段；为空表示关闭
+http_access_log_path|HTTP/HTTPS 代理访问日志文件路径，输出 JSON Lines，包含时间戳、请求方法、URL、响应状态码、请求/响应字节数和处理耗时；异常、错误响应和 LocalProxy 目标连接重试事件会额外输出 `phase`、`slowest_phase` 和阶段耗时字段；HTTP 上游连接池相关请求会记录 `upstream_conn`（`new`/`reused`）、`upstream_pool_event`、`upstream_probe`、`upstream_probe_method`、`upstream_probe_status`、`upstream_probe_ms`、`upstream_probe_error`；为空表示关闭
 http_access_log_max_size_mb|HTTP/HTTPS 代理访问日志单文件最大大小，单位 MB，超过后轮转；0 表示关闭内置轮转
 http_access_log_max_backups|HTTP/HTTPS 代理访问日志轮转保留文件数，例如 3 会保留 `.1.gz` 到 `.3.gz`
 http_access_log_mask_query_keys|访问日志 URL 中需要脱敏的 query key，逗号分隔；默认空表示不脱敏
@@ -37,6 +37,13 @@ target_connect_timeout_seconds|npc 或 nps LocalProxy 连接目标服务器的�
 target_connect_retry_count|npc 或 nps LocalProxy 连接目标服务器失败或超时时的重试次数，默认 2；配置 0 表示不重试
 target_connect_retry_interval_ms|npc 或 nps LocalProxy 连接目标服务器失败后、下一次重试前的最大随机等待毫秒数，默认 0 表示不等待；配置 500 表示随机等待 1~500ms
 upstream_response_timeout_seconds|nps HTTP 代理等待上游响应头的超时时间，直接配置秒数，默认 0 表示不限制；超时后返回 504，并在访问日志中标记 `phase=response_header`
+http_upstream_keepalive|HTTP 域名代理是否复用上游 TCP/TLS 连接池，默认 `true`；每个请求复用连接前会按配置探活
+http_upstream_keepalive_idle_timeout_seconds|连接池空闲连接保留时间，单位秒，默认 30；应小于上游/NAT 空闲超时
+http_upstream_keepalive_max_ttl_seconds|连接池连接最大存活时间，单位秒，默认 300；0 表示不限制
+http_upstream_keepalive_max_idle_per_target|每个目标/域名/客户端组合最多保留的空闲连接数，默认 32
+http_upstream_keepalive_probe_method|复用连接前探活方法，可选 `HEAD`、`OPTIONS`、`NONE`，默认 `HEAD`；探活失败会丢弃旧连接并新建连接，不重放已发送的业务请求
+http_upstream_keepalive_probe_path|复用连接探活请求路径，默认 `/`；建议配置为上游轻量接口路径
+http_upstream_keepalive_probe_timeout_ms|复用连接探活响应头超时，单位毫秒，默认 1000；探活超时视为连接不可用并换新连接
 global_black_ip_list|全局 IP 黑名单，多个精确 IP 使用英文逗号分隔，不支持 CIDR；保存后立即生效
 
 ## Web 在线修改与热加载
@@ -51,6 +58,7 @@ global_black_ip_list|全局 IP 黑名单，多个精确 IP 使用英文逗号分
 - `target_connect_retry_count`
 - `target_connect_retry_interval_ms`
 - `upstream_response_timeout_seconds`
+- `http_upstream_keepalive` 及 `http_upstream_keepalive_*` 连接池与探活配置
 - `allow_ports`
 - `global_black_ip_list`；多个精确 IP 使用英文逗号分隔，不支持 CIDR
 - Web 登录、API 鉴权、用户权限与限额开关

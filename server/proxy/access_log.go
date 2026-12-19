@@ -25,35 +25,42 @@ import (
 )
 
 type httpAccessLogEntry struct {
-	Timestamp        string `json:"timestamp"`
-	Event            string `json:"event,omitempty"`
-	Method           string `json:"method"`
-	Scheme           string `json:"scheme,omitempty"`
-	Host             string `json:"host,omitempty"`
-	URL              string `json:"url"`
-	RemoteAddr       string `json:"remote_addr,omitempty"`
-	HostID           int    `json:"host_id,omitempty"`
-	ClientID         int    `json:"client_id,omitempty"`
-	Target           string `json:"target,omitempty"`
-	StatusCode       int    `json:"status_code,omitempty"`
-	RequestBytes     int64  `json:"request_bytes,omitempty"`
-	ResponseBytes    int64  `json:"response_bytes,omitempty"`
-	DurationMS       int64  `json:"duration_ms"`
-	Phase            string `json:"phase,omitempty"`
-	SlowestPhase     string `json:"slowest_phase,omitempty"`
-	SlowestPhaseMS   int64  `json:"slowest_phase_ms,omitempty"`
-	TargetConnectMS  int64  `json:"target_connect_ms,omitempty"`
-	RequestWriteMS   int64  `json:"request_write_ms,omitempty"`
-	ResponseHeaderMS int64  `json:"response_header_ms,omitempty"`
-	ResponseWriteMS  int64  `json:"response_write_ms,omitempty"`
-	TLSPassthrough   bool   `json:"tls_passthrough,omitempty"`
-	Error            string `json:"error,omitempty"`
-	ErrorType        string `json:"error_type,omitempty"`
-	RetrySource      string `json:"retry_source,omitempty"`
-	RetryAttempt     int    `json:"retry_attempt,omitempty"`
-	RetryAttempts    int    `json:"retry_attempts,omitempty"`
-	RetryDelayMS     int64  `json:"retry_delay_ms,omitempty"`
-	RetryAfterMS     int64  `json:"retry_after_ms,omitempty"`
+	Timestamp           string `json:"timestamp"`
+	Event               string `json:"event,omitempty"`
+	Method              string `json:"method"`
+	Scheme              string `json:"scheme,omitempty"`
+	Host                string `json:"host,omitempty"`
+	URL                 string `json:"url"`
+	RemoteAddr          string `json:"remote_addr,omitempty"`
+	HostID              int    `json:"host_id,omitempty"`
+	ClientID            int    `json:"client_id,omitempty"`
+	Target              string `json:"target,omitempty"`
+	StatusCode          int    `json:"status_code,omitempty"`
+	RequestBytes        int64  `json:"request_bytes,omitempty"`
+	ResponseBytes       int64  `json:"response_bytes,omitempty"`
+	DurationMS          int64  `json:"duration_ms"`
+	Phase               string `json:"phase,omitempty"`
+	SlowestPhase        string `json:"slowest_phase,omitempty"`
+	SlowestPhaseMS      int64  `json:"slowest_phase_ms,omitempty"`
+	TargetConnectMS     int64  `json:"target_connect_ms,omitempty"`
+	RequestWriteMS      int64  `json:"request_write_ms,omitempty"`
+	ResponseHeaderMS    int64  `json:"response_header_ms,omitempty"`
+	ResponseWriteMS     int64  `json:"response_write_ms,omitempty"`
+	TLSPassthrough      bool   `json:"tls_passthrough,omitempty"`
+	UpstreamConn        string `json:"upstream_conn,omitempty"`
+	UpstreamPoolEvent   string `json:"upstream_pool_event,omitempty"`
+	UpstreamProbe       string `json:"upstream_probe,omitempty"`
+	UpstreamProbeMethod string `json:"upstream_probe_method,omitempty"`
+	UpstreamProbeStatus int    `json:"upstream_probe_status,omitempty"`
+	UpstreamProbeMS     int64  `json:"upstream_probe_ms,omitempty"`
+	UpstreamProbeError  string `json:"upstream_probe_error,omitempty"`
+	Error               string `json:"error,omitempty"`
+	ErrorType           string `json:"error_type,omitempty"`
+	RetrySource         string `json:"retry_source,omitempty"`
+	RetryAttempt        int    `json:"retry_attempt,omitempty"`
+	RetryAttempts       int    `json:"retry_attempts,omitempty"`
+	RetryDelayMS        int64  `json:"retry_delay_ms,omitempty"`
+	RetryAfterMS        int64  `json:"retry_after_ms,omitempty"`
 }
 
 const (
@@ -201,6 +208,42 @@ func (record *httpAccessLogRecord) SetErrorDetails(err error) {
 	if target := strings.TrimSpace(circuitErr.Target); target != "" {
 		record.entry.Target = target
 	}
+}
+
+func (record *httpAccessLogRecord) SetUpstreamConn(reused bool) {
+	if record == nil {
+		return
+	}
+	if reused {
+		record.entry.UpstreamConn = "reused"
+	} else {
+		record.entry.UpstreamConn = "new"
+	}
+}
+
+func (record *httpAccessLogRecord) SetUpstreamPoolEvent(event string) {
+	if record == nil {
+		return
+	}
+	record.entry.UpstreamPoolEvent = event
+}
+
+func (record *httpAccessLogRecord) SetUpstreamProbe(method string, statusCode int, duration time.Duration, err error) {
+	if record == nil {
+		return
+	}
+	record.entry.UpstreamProbeMethod = method
+	record.entry.UpstreamProbeStatus = statusCode
+	if duration >= 0 {
+		record.entry.UpstreamProbeMS = duration.Milliseconds()
+	}
+	if err != nil {
+		record.entry.UpstreamProbe = "failed"
+		record.entry.UpstreamProbeError = err.Error()
+		return
+	}
+	record.entry.UpstreamProbe = "ok"
+	record.entry.UpstreamProbeError = ""
 }
 
 func (record *httpAccessLogRecord) AddPhaseDuration(phase string, d time.Duration) {
@@ -371,6 +414,13 @@ func buildHTTPAccessLogLine(entry httpAccessLogEntry) ([]byte, error) {
 	add("request_bytes", entry.RequestBytes, false)
 	add("response_bytes", entry.ResponseBytes, false)
 	add("tls_passthrough", entry.TLSPassthrough, false)
+	add("upstream_conn", entry.UpstreamConn, false)
+	add("upstream_pool_event", entry.UpstreamPoolEvent, false)
+	add("upstream_probe", entry.UpstreamProbe, false)
+	add("upstream_probe_method", entry.UpstreamProbeMethod, false)
+	add("upstream_probe_status", entry.UpstreamProbeStatus, false)
+	add("upstream_probe_ms", entry.UpstreamProbeMS, false)
+	add("upstream_probe_error", entry.UpstreamProbeError, false)
 	add("error", entry.Error, false)
 	add("error_type", entry.ErrorType, false)
 	add("retry_source", entry.RetrySource, false)
@@ -652,6 +702,8 @@ func classifyHTTPAccessLogError(errText string) string {
 		return "timeout"
 	case strings.Contains(lower, "broken pipe"),
 		strings.Contains(lower, "connection reset"),
+		strings.Contains(lower, "connection aborted"),
+		strings.Contains(lower, "connection was aborted"),
 		strings.Contains(lower, "forcibly closed"),
 		strings.Contains(lower, "use of closed network connection"),
 		lower == "eof",

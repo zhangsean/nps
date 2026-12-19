@@ -36,10 +36,12 @@ func TestConfigApplyPlanUpdatesRuntimeBridgeAndHTTPConfig(t *testing.T) {
 	previousBridge := Bridge
 	previousTimeout := proxy.UpstreamResponseTimeout()
 	previousBlackIps := proxy.GlobalBlackIpList()
+	previousPoolConfig := proxy.GetHTTPUpstreamPoolConfig()
 	t.Cleanup(func() {
 		Bridge = previousBridge
 		proxy.SetUpstreamResponseTimeout(previousTimeout)
 		proxy.SetGlobalBlackIpList(previousBlackIps)
+		proxy.SetHTTPUpstreamPoolConfig(previousPoolConfig)
 	})
 	Bridge = bridge.NewTunnel(0, "tcp", false, &sync.Map{}, 60, 2, 2, 2, 0)
 	values := requiredTestConfig()
@@ -88,6 +90,62 @@ func TestPrepareConfigApplyRejectsInvalidValues(t *testing.T) {
 	values["global_black_ip_list"] = "192.0.2.10,not-an-ip"
 	if _, err := PrepareConfigApply(values, []string{"global_black_ip_list"}); err == nil {
 		t.Fatal("invalid global IP blacklist should be rejected")
+	}
+}
+
+func TestConfigApplyPlanUpdatesHTTPUpstreamPoolConfig(t *testing.T) {
+	previousPoolConfig := proxy.GetHTTPUpstreamPoolConfig()
+	t.Cleanup(func() {
+		proxy.SetHTTPUpstreamPoolConfig(previousPoolConfig)
+	})
+	values := requiredTestConfig()
+	values["http_upstream_keepalive"] = "false"
+	values["http_upstream_keepalive_idle_timeout_seconds"] = "15"
+	values["http_upstream_keepalive_max_ttl_seconds"] = "0"
+	values["http_upstream_keepalive_max_idle_per_target"] = "8"
+	values["http_upstream_keepalive_probe_method"] = "options"
+	values["http_upstream_keepalive_probe_path"] = "/health"
+	values["http_upstream_keepalive_probe_timeout_ms"] = "250"
+	changed := []string{
+		"http_upstream_keepalive",
+		"http_upstream_keepalive_idle_timeout_seconds",
+		"http_upstream_keepalive_max_idle_per_target",
+		"http_upstream_keepalive_max_ttl_seconds",
+		"http_upstream_keepalive_probe_method",
+		"http_upstream_keepalive_probe_path",
+		"http_upstream_keepalive_probe_timeout_ms",
+	}
+	plan, err := PrepareConfigApply(values, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(plan.HotApplied, changed) {
+		t.Fatalf("hot keys = %#v", plan.HotApplied)
+	}
+	if err := plan.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	got := proxy.GetHTTPUpstreamPoolConfig()
+	if got.Enabled || got.IdleTimeout != 15*time.Second || got.MaxTTL != 0 || got.MaxIdlePerTarget != 8 || got.ProbeMethod != proxy.HTTPUpstreamProbeMethodOptions || got.ProbePath != "/health" || got.ProbeTimeout != 250*time.Millisecond {
+		t.Fatalf("upstream pool config = %#v", got)
+	}
+}
+
+func TestPrepareConfigApplyRejectsInvalidUpstreamPoolConfig(t *testing.T) {
+	values := requiredTestConfig()
+	values["http_upstream_keepalive"] = "sometimes"
+	if _, err := PrepareConfigApply(values, []string{"http_upstream_keepalive"}); err == nil {
+		t.Fatal("invalid upstream pool boolean should be rejected")
+	}
+	values = requiredTestConfig()
+	values["http_upstream_keepalive_probe_method"] = "GET"
+	if _, err := PrepareConfigApply(values, []string{"http_upstream_keepalive_probe_method"}); err == nil {
+		t.Fatal("invalid probe method should be rejected")
+	}
+	values = requiredTestConfig()
+	values["http_upstream_keepalive_probe_path"] = "health"
+	if _, err := PrepareConfigApply(values, []string{"http_upstream_keepalive_probe_path"}); err == nil {
+		t.Fatal("probe path without leading slash should be rejected")
 	}
 }
 

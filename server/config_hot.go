@@ -26,38 +26,45 @@ const (
 )
 
 var hotConfigKeys = map[string]struct{}{
-	"allow_connection_num_limit":        {},
-	"allow_flow_limit":                  {},
-	"allow_local_proxy":                 {},
-	"allow_multi_ip":                    {},
-	"allow_ports":                       {},
-	"allow_rate_limit":                  {},
-	"allow_tunnel_num_limit":            {},
-	"allow_user_change_username":        {},
-	"allow_user_login":                  {},
-	"allow_user_register":               {},
-	"auth_crypt_key":                    {},
-	"auth_key":                          {},
-	"client_connect_timeout_seconds":    {},
-	"disconnect_timeout":                {},
-	"global_black_ip_list":              {},
-	"http_add_origin_header":            {},
-	"http_trust_forwarded_proto":        {},
-	"ip_location":                       {},
-	"ip_location_api":                   {},
-	"ip_location_api_cooldown_minutes":  {},
-	"ip_location_apis":                  {},
-	"ip_location_cache_hours":           {},
-	"ip_location_fail_cache_minutes":    {},
-	"ip_location_max_attempts":          {},
-	"ip_location_min_interval_seconds":  {},
-	"open_captcha":                      {},
-	"target_connect_retry_count":        {},
-	"target_connect_retry_interval_ms":  {},
-	"target_connect_timeout_seconds":    {},
-	"upstream_response_timeout_seconds": {},
-	"web_password":                      {},
-	"web_username":                      {},
+	"allow_connection_num_limit":                   {},
+	"allow_flow_limit":                             {},
+	"allow_local_proxy":                            {},
+	"allow_multi_ip":                               {},
+	"allow_ports":                                  {},
+	"allow_rate_limit":                             {},
+	"allow_tunnel_num_limit":                       {},
+	"allow_user_change_username":                   {},
+	"allow_user_login":                             {},
+	"allow_user_register":                          {},
+	"auth_crypt_key":                               {},
+	"auth_key":                                     {},
+	"client_connect_timeout_seconds":               {},
+	"disconnect_timeout":                           {},
+	"global_black_ip_list":                         {},
+	"http_add_origin_header":                       {},
+	"http_trust_forwarded_proto":                   {},
+	"http_upstream_keepalive":                      {},
+	"http_upstream_keepalive_idle_timeout_seconds": {},
+	"http_upstream_keepalive_max_ttl_seconds":      {},
+	"http_upstream_keepalive_max_idle_per_target":  {},
+	"http_upstream_keepalive_probe_method":         {},
+	"http_upstream_keepalive_probe_path":           {},
+	"http_upstream_keepalive_probe_timeout_ms":     {},
+	"ip_location":                                  {},
+	"ip_location_api":                              {},
+	"ip_location_api_cooldown_minutes":             {},
+	"ip_location_apis":                             {},
+	"ip_location_cache_hours":                      {},
+	"ip_location_fail_cache_minutes":               {},
+	"ip_location_max_attempts":                     {},
+	"ip_location_min_interval_seconds":             {},
+	"open_captcha":                                 {},
+	"target_connect_retry_count":                   {},
+	"target_connect_retry_interval_ms":             {},
+	"target_connect_timeout_seconds":               {},
+	"upstream_response_timeout_seconds":            {},
+	"web_password":                                 {},
+	"web_username":                                 {},
 }
 
 var restartConfigKeys = map[string]struct{}{
@@ -112,23 +119,31 @@ var booleanHotConfigKeys = map[string]struct{}{
 	"allow_user_register":        {},
 	"http_add_origin_header":     {},
 	"http_trust_forwarded_proto": {},
+	"http_upstream_keepalive":    {},
 	"ip_location":                {},
 	"open_captcha":               {},
 }
 
 type ConfigApplyPlan struct {
-	Changed         []string
-	HotApplied      []string
-	RestartRequired []string
-	Deferred        []string
-	values          map[string]string
-	disconnect      int
-	clientTimeout   int
-	targetTimeout   int
-	retryCount      int
-	retryInterval   int
-	upstreamTimeout int
-	globalBlackIps  []string
+	Changed                      []string
+	HotApplied                   []string
+	RestartRequired              []string
+	Deferred                     []string
+	values                       map[string]string
+	disconnect                   int
+	clientTimeout                int
+	targetTimeout                int
+	retryCount                   int
+	retryInterval                int
+	upstreamTimeout              int
+	upstreamPoolEnabled          bool
+	upstreamPoolIdleTimeout      int
+	upstreamPoolMaxTTL           int
+	upstreamPoolMaxIdlePerTarget int
+	upstreamPoolProbeTimeoutMS   int
+	upstreamPoolProbeMethod      string
+	upstreamPoolProbePath        string
+	globalBlackIps               []string
 }
 
 func ConfigKeyApplyMode(key string) ConfigApplyMode {
@@ -214,6 +229,39 @@ func PrepareConfigApply(values map[string]string, changed []string) (*ConfigAppl
 	if plan.upstreamTimeout, err = configInt(plan.values, "upstream_response_timeout_seconds", 0, 0, 86400); err != nil {
 		return nil, err
 	}
+	plan.upstreamPoolEnabled = true
+	if raw := strings.TrimSpace(plan.values["http_upstream_keepalive"]); raw != "" {
+		value, parseErr := strconv.ParseBool(raw)
+		if parseErr != nil {
+			return nil, fmt.Errorf("http_upstream_keepalive must be true or false")
+		}
+		plan.upstreamPoolEnabled = value
+	}
+	if plan.upstreamPoolIdleTimeout, err = configInt(plan.values, "http_upstream_keepalive_idle_timeout_seconds", 30, 1, 86400); err != nil {
+		return nil, err
+	}
+	if plan.upstreamPoolMaxTTL, err = configInt(plan.values, "http_upstream_keepalive_max_ttl_seconds", 300, 0, 86400); err != nil {
+		return nil, err
+	}
+	if plan.upstreamPoolMaxIdlePerTarget, err = configInt(plan.values, "http_upstream_keepalive_max_idle_per_target", 32, 1, 10000); err != nil {
+		return nil, err
+	}
+	if plan.upstreamPoolProbeTimeoutMS, err = configInt(plan.values, "http_upstream_keepalive_probe_timeout_ms", 1000, 1, 60000); err != nil {
+		return nil, err
+	}
+	probeMethod, probeMethodOK := proxy.NormalizeHTTPUpstreamProbeMethod(plan.values["http_upstream_keepalive_probe_method"])
+	if !probeMethodOK {
+		return nil, fmt.Errorf("http_upstream_keepalive_probe_method must be HEAD, OPTIONS or NONE")
+	}
+	plan.upstreamPoolProbeMethod = probeMethod
+	probePath := strings.TrimSpace(plan.values["http_upstream_keepalive_probe_path"])
+	if probePath == "" {
+		probePath = "/"
+	}
+	if !strings.HasPrefix(probePath, "/") {
+		return nil, fmt.Errorf("http_upstream_keepalive_probe_path must start with /")
+	}
+	plan.upstreamPoolProbePath = probePath
 	if plan.globalBlackIps, err = proxy.ParseGlobalBlackIpList(plan.values["global_black_ip_list"]); err != nil {
 		return nil, err
 	}
@@ -264,6 +312,15 @@ func (plan *ConfigApplyPlan) Apply() error {
 		Bridge.UpdateRuntimeConfig(plan.disconnect, plan.clientTimeout, plan.targetTimeout, plan.retryCount, plan.retryInterval)
 	}
 	proxy.SetUpstreamResponseTimeout(time.Duration(plan.upstreamTimeout) * time.Second)
+	proxy.SetHTTPUpstreamPoolConfig(proxy.HTTPUpstreamPoolConfig{
+		Enabled:          plan.upstreamPoolEnabled,
+		IdleTimeout:      time.Duration(plan.upstreamPoolIdleTimeout) * time.Second,
+		MaxTTL:           time.Duration(plan.upstreamPoolMaxTTL) * time.Second,
+		MaxIdlePerTarget: plan.upstreamPoolMaxIdlePerTarget,
+		ProbeMethod:      plan.upstreamPoolProbeMethod,
+		ProbePath:        plan.upstreamPoolProbePath,
+		ProbeTimeout:     time.Duration(plan.upstreamPoolProbeTimeoutMS) * time.Millisecond,
+	})
 	proxy.SetGlobalBlackIpList(plan.globalBlackIps)
 	tool.SetAllowPorts(plan.values["allow_ports"])
 	return nil
