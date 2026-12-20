@@ -6,7 +6,7 @@ import (
 	"log"
 	"math"
 	"net"
-	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -48,15 +48,12 @@ type Mux struct {
 	connType           string
 	writeQueue         priorityQueue
 	newConnQueue       connQueue
+	closeMu            sync.Mutex
 }
 
 func NewMux(c net.Conn, connType string, pingCheckThreshold int) *Mux {
 	//c.(*net.TCPConn).SetReadBuffer(0)
 	//c.(*net.TCPConn).SetWriteBuffer(0)
-	fd, err := getConnFd(c)
-	if err != nil {
-		log.Println(err)
-	}
 	var checkThreshold uint32
 	if pingCheckThreshold <= 0 {
 		if connType == "kcp" {
@@ -73,7 +70,7 @@ func NewMux(c net.Conn, connType string, pingCheckThreshold int) *Mux {
 		id:                 0,
 		closeChan:          make(chan struct{}, 1),
 		newConnCh:          make(chan *conn),
-		bw:                 NewBandwidth(fd),
+		bw:                 NewBandwidth(c),
 		IsClose:            false,
 		connType:           connType,
 		pingCh:             make(chan []byte),
@@ -335,10 +332,13 @@ func (s *Mux) newMsg(connection *conn, pack *muxPackager) (err error) {
 }
 
 func (s *Mux) Close() (err error) {
+	s.closeMu.Lock()
 	if s.IsClose {
+		s.closeMu.Unlock()
 		return errors.New("the mux has closed")
 	}
 	s.IsClose = true
+	s.closeMu.Unlock()
 	log.Println("close mux")
 	s.connMap.Close()
 	//s.connMap = nil
@@ -392,12 +392,12 @@ type bandwidth struct {
 	readStart     time.Time
 	lastReadStart time.Time
 	bufLength     uint32
-	fd            *os.File
+	conn          net.Conn
 	calcThreshold uint32
 }
 
-func NewBandwidth(fd *os.File) *bandwidth {
-	return &bandwidth{fd: fd}
+func NewBandwidth(conn net.Conn) *bandwidth {
+	return &bandwidth{conn: conn}
 }
 
 func (Self *bandwidth) StartRead() {
@@ -416,7 +416,7 @@ func (Self *bandwidth) SetCopySize(n uint16) {
 
 func (Self *bandwidth) calcBandWidth() {
 	t := Self.readStart.Sub(Self.lastReadStart)
-	bufferSize, err := sysGetSock(Self.fd)
+	bufferSize, err := sysGetSock(Self.conn)
 	if err != nil {
 		log.Println(err)
 		Self.bufLength = 0

@@ -25,6 +25,11 @@ https://natnps.com/
 
 
 ## 更新日志
+- 2026-12-20  v0.27.40
+  - **修复**：`nps_mux.NewMux` 不再调用 `(*net.TCPConn).File()` 查询 `SO_RCVBUF`，改用 `syscall.Conn.SyscallConn().Control` 无侵入查询，避免把原 socket 切成 blocking 模式并泄漏 dup fd；该问题会导致 mux `readSession` 阻塞在 `syscall.Read`、`Close` 无法唤醒，客户端重连替换旧连接时持续泄漏 OS 线程、goroutine 和 fd。
+  - **修复**：`Mux.Close()` 增加互斥保护，避免并发关闭同一 mux 时重复关闭 channel/阻塞。
+  - **测试**：新增 Linux 回归测试校验 `NewMux`/`sysGetSock` 前后原 TCP 连接保持 `O_NONBLOCK`。
+
 - 2026-12-20  v0.27.39
   - **优化**：HTTP 域名代理上游连接池默认探活方式由 `HEAD` 改为 `NONE`，不再向上游发送额外探活请求，兼容任意类型上游服务（含旧版 nps）；仍可通过 `http_upstream_keepalive_probe_method` 显式启用 `HEAD`/`OPTIONS`。
   - **优化**：HTTP 域名代理响应改为完整缓冲后再写回下游（超过 8MiB 自动落临时文件，流式 `text/event-stream` 与协议升级除外），确保分块/分批返回的大 JSON、脚本、样式等完整返回，不再出现半截内容。

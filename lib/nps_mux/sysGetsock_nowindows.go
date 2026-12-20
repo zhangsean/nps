@@ -5,33 +5,39 @@ package nps_mux
 
 import (
 	"net"
-	"os"
 	"syscall"
 )
 
-func sysGetSock(fd *os.File) (bufferSize int, err error) {
-	if fd != nil {
-		return syscall.GetsockoptInt(int(fd.Fd()), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
-	} else {
-		return 5 * 1024 * 1024, nil
-	}
-}
-
-func getConnFd(c net.Conn) (fd *os.File, err error) {
-	switch c.(type) {
-	case *net.TCPConn:
-		fd, err = c.(*net.TCPConn).File()
-		if err != nil {
-			return
-		}
-		return
-	case *net.UDPConn:
-		fd, err = c.(*net.UDPConn).File()
-		if err != nil {
-			return
-		}
-		return
-	default:
+// sysGetSock queries SO_RCVBUF through syscall.RawConn without duplicating the
+// descriptor or switching it to blocking mode. Calling (*net.TCPConn).File()
+// here would leave the original socket in blocking mode, making Close unable
+// to interrupt mux readSession and leaking one OS thread and one dup fd per mux.
+func sysGetSock(c net.Conn) (bufferSize int, err error) {
+	bufferSize = 5 * 1024 * 1024
+	if c == nil {
 		return
 	}
+	sc, ok := c.(syscall.Conn)
+	if !ok {
+		return
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return bufferSize, nil
+	}
+	var sockErr error
+	controlErr := raw.Control(func(fd uintptr) {
+		size, queryErr := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if queryErr != nil {
+			sockErr = queryErr
+			return
+		}
+		if size > 0 {
+			bufferSize = size
+		}
+	})
+	if controlErr != nil {
+		return bufferSize, controlErr
+	}
+	return bufferSize, sockErr
 }
