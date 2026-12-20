@@ -504,14 +504,46 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 		}
 		return httpProxyAttemptResult{retryable: retryable, phase: httpAccessLogPhaseResponseHeader, targetAddr: targetAddr, err: err, reused: reused}
 	}
-	defer func() {
-		if resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-	}()
-
 	accessLog.SetStatusCode(resp.StatusCode)
 	responseWriteStart := time.Now()
+	streamResponse := !shouldBufferHTTPResponse(resp) || r.Method == http.MethodHead
+	if streamResponse {
+		defer func() {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}()
+	} else {
+		respBuf, bodyErr := bufferHTTPResponseBody(resp)
+		if bodyErr != nil {
+			accessLog.SetPhase(httpAccessLogPhaseResponseBody)
+			accessLog.AddPhaseDuration(httpAccessLogPhaseResponseWrite, time.Since(responseWriteStart))
+			accessLog.Finish("upstream response body read failed after upstream status " + strconv.Itoa(resp.StatusCode) + ": " + bodyErr.Error())
+			logs.Error(bodyErr)
+			retryable := isRetryableUpstreamDisconnect(bodyErr) && isResponseHeaderDisconnectRetryAllowed(host, r.Method)
+			return httpProxyAttemptResult{retryable: retryable, phase: httpAccessLogPhaseResponseBody, targetAddr: targetAddr, err: bodyErr, reused: reused}
+		}
+		defer func() {
+			_ = respBuf.Close()
+		}()
+		if respBuf.size == 0 {
+			resp.Body = http.NoBody
+		} else {
+			reader, readerErr := respBuf.Reader()
+			if readerErr != nil {
+				accessLog.SetPhase(httpAccessLogPhaseResponseBody)
+				accessLog.AddPhaseDuration(httpAccessLogPhaseResponseWrite, time.Since(responseWriteStart))
+				accessLog.Finish("upstream response body reader failed after upstream status " + strconv.Itoa(resp.StatusCode) + ": " + readerErr.Error())
+				logs.Error(readerErr)
+				retryable := isRetryableUpstreamDisconnect(readerErr) && isResponseHeaderDisconnectRetryAllowed(host, r.Method)
+				return httpProxyAttemptResult{retryable: retryable, phase: httpAccessLogPhaseResponseBody, targetAddr: targetAddr, err: readerErr, reused: reused}
+			}
+			resp.Body = reader
+		}
+		if resp.ContentLength >= 0 {
+			resp.ContentLength = respBuf.size
+		}
+	}
 	responseConn := conn.NewLenConn(c)
 	if err = resp.Write(responseConn); err != nil {
 		accessLog.SetPhase(httpAccessLogPhaseResponseWrite)
@@ -525,10 +557,12 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 	accessLog.AddPhaseDuration(httpAccessLogPhaseResponseWrite, time.Since(responseWriteStart))
 	accessLog.SetResponseBytes(int64(responseConn.Len))
 	bodyCloseErr := error(nil)
-	if resp.Body != nil {
+	if streamResponse && resp.Body != nil {
 		bodyCloseErr = resp.Body.Close()
 	}
-	if poolCfg.Enabled && bodyCloseErr == nil && httpResponseAllowsReuse(resp) {
+	// HEAD responses must not be reused: some upstream servers (including older
+	// nps versions) mishandle a follow-up request on a connection that served HEAD.
+	if poolCfg.Enabled && bodyCloseErr == nil && r.Method != http.MethodHead && httpResponseAllowsReuse(resp) {
 		upstream.lastUsed = time.Now()
 		defaultHTTPUpstreamPool.put(upstream, poolCfg)
 		upstream = nil

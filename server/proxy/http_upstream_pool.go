@@ -48,18 +48,18 @@ func DefaultHTTPUpstreamPoolConfig() HTTPUpstreamPoolConfig {
 		IdleTimeout:      defaultHTTPUpstreamPoolIdleTimeout,
 		MaxTTL:           defaultHTTPUpstreamPoolMaxTTL,
 		MaxIdlePerTarget: defaultHTTPUpstreamPoolMaxIdlePerHost,
-		ProbeMethod:      HTTPUpstreamProbeMethodHead,
+		ProbeMethod:      HTTPUpstreamProbeMethodNone,
 		ProbePath:        defaultHTTPUpstreamPoolProbePath,
 		ProbeTimeout:     defaultHTTPUpstreamPoolProbeTimeout,
 	}
 }
 
 // NormalizeHTTPUpstreamProbeMethod validates and uppercases a configured probe
-// method. An empty value defaults to HEAD.
+// method. An empty value defaults to NONE (no active probe request).
 func NormalizeHTTPUpstreamProbeMethod(method string) (string, bool) {
 	method = strings.ToUpper(strings.TrimSpace(method))
 	if method == "" {
-		return HTTPUpstreamProbeMethodHead, true
+		return HTTPUpstreamProbeMethodNone, true
 	}
 	switch method {
 	case HTTPUpstreamProbeMethodHead, HTTPUpstreamProbeMethodOptions, HTTPUpstreamProbeMethodNone:
@@ -84,7 +84,7 @@ func normalizeHTTPUpstreamPoolConfig(cfg HTTPUpstreamPoolConfig) HTTPUpstreamPoo
 	}
 	method, ok := NormalizeHTTPUpstreamProbeMethod(cfg.ProbeMethod)
 	if !ok {
-		method = HTTPUpstreamProbeMethodHead
+		method = HTTPUpstreamProbeMethodNone
 	}
 	cfg.ProbeMethod = method
 	cfg.ProbePath = strings.TrimSpace(cfg.ProbePath)

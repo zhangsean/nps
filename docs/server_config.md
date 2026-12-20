@@ -37,11 +37,11 @@ target_connect_timeout_seconds|npc 或 nps LocalProxy 连接目标服务器的�
 target_connect_retry_count|npc 或 nps LocalProxy 连接目标服务器失败或超时时的重试次数，默认 2；配置 0 表示不重试
 target_connect_retry_interval_ms|npc 或 nps LocalProxy 连接目标服务器失败后、下一次重试前的最大随机等待毫秒数，默认 0 表示不等待；配置 500 表示随机等待 1~500ms
 upstream_response_timeout_seconds|nps HTTP 代理等待上游响应头的超时时间，直接配置秒数，默认 0 表示不限制；超时后返回 504，并在访问日志中标记 `phase=response_header`
-http_upstream_keepalive|HTTP 域名代理是否复用上游 TCP/TLS 连接池，默认 `true`；每个请求复用连接前会按配置探活
+http_upstream_keepalive|HTTP 域名代理是否复用上游 TCP/TLS 连接池，默认 `true`；上游响应会完整缓冲后再返回下游，避免分批/分块响应被截断；复用连接按配置探活
 http_upstream_keepalive_idle_timeout_seconds|连接池空闲连接保留时间，单位秒，默认 30；应小于上游/NAT 空闲超时
 http_upstream_keepalive_max_ttl_seconds|连接池连接最大存活时间，单位秒，默认 300；0 表示不限制
 http_upstream_keepalive_max_idle_per_target|每个目标/域名/客户端组合最多保留的空闲连接数，默认 32
-http_upstream_keepalive_probe_method|复用连接前探活方法，可选 `HEAD`、`OPTIONS`、`NONE`，默认 `HEAD`；探活失败会丢弃旧连接并新建连接，不重放已发送的业务请求
+http_upstream_keepalive_probe_method|复用连接前探活方法，可选 `HEAD`、`OPTIONS`、`NONE`，默认 `NONE`（不发送探活请求，兼容任意上游）；探活失败会丢弃旧连接并新建连接，不重放已发送的业务请求
 http_upstream_keepalive_probe_path|复用连接探活请求路径，默认 `/`；建议配置为上游轻量接口路径
 http_upstream_keepalive_probe_timeout_ms|复用连接探活响应头超时，单位毫秒，默认 1000；探活超时视为连接不可用并换新连接
 global_black_ip_list|全局 IP 黑名单，多个精确 IP 使用英文逗号分隔，不支持 CIDR；保存后立即生效

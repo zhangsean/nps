@@ -71,6 +71,7 @@ const (
 	httpAccessLogPhaseRequestBuild   = "request_build"
 	httpAccessLogPhaseRequestWrite   = "request_write"
 	httpAccessLogPhaseResponseHeader = "response_header"
+	httpAccessLogPhaseResponseBody   = "response_body"
 	httpAccessLogPhaseResponseWrite  = "response_write"
 	httpAccessLogPhaseComplete       = "complete"
 	httpAccessLogPhaseUnknown        = "unknown"
