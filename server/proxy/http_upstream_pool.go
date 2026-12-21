@@ -329,6 +329,30 @@ func (p *httpUpstreamPool) closeAllIdle() {
 	}
 }
 
+// dropIdle closes all idle connections for one pool key. It is called when a
+// reused connection fails before the request completes, since the upstream
+// likely closed the other idle keep-alive connections at the same time.
+func (p *httpUpstreamPool) dropIdle(key httpUpstreamPoolKey) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	items := p.idle[key]
+	if len(items) == 0 {
+		p.mu.Unlock()
+		return
+	}
+	delete(p.idle, key)
+	p.idleCount -= len(items)
+	if p.idleCount < 0 {
+		p.idleCount = 0
+	}
+	p.mu.Unlock()
+	for _, item := range items {
+		item.close()
+	}
+}
+
 type httpUpstreamProbeResult struct {
 	Method     string
 	StatusCode int

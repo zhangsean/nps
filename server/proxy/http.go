@@ -345,10 +345,16 @@ func (s *httpServer) proxyHTTPRequestWithRetry(c *conn.Conn, host *file.Host, r 
 		attempts = 1
 	}
 	retryInterval := s.upstreamDisconnectRetryInterval()
+	forceFresh := false
 	for attempt := 1; attempt <= attempts; attempt++ {
-		result := s.proxyHTTPRequestOnce(c, host, r, requestBytes, accessLog)
+		result := s.proxyHTTPRequestOnce(c, host, r, requestBytes, accessLog, forceFresh)
 		if result.ok {
 			return true
+		}
+		if result.reused {
+			// A failed pooled connection must not be followed by another idle
+			// candidate: retry with a freshly dialed connection instead.
+			forceFresh = true
 		}
 		if !result.retryable || attempt == attempts {
 			if result.reused {
@@ -386,7 +392,7 @@ func (s *httpServer) proxyHTTPRequestWithRetry(c *conn.Conn, host *file.Host, r 
 	return false
 }
 
-func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http.Request, requestBytes []byte, accessLog *httpAccessLogRecord) httpProxyAttemptResult {
+func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http.Request, requestBytes []byte, accessLog *httpAccessLogRecord, skipPool bool) httpProxyAttemptResult {
 	targetHosts, err := host.Target.GetRoundRobinTargets()
 	if err != nil {
 		return httpProxyAttemptResult{phase: httpAccessLogPhaseTargetConnect, err: err}
@@ -414,7 +420,7 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 		}
 	}()
 
-	if poolCfg.Enabled {
+	if poolCfg.Enabled && !skipPool {
 		ensureHTTPUpstreamPoolJanitor()
 		if candidate := defaultHTTPUpstreamPool.take(poolKey, poolCfg); candidate != nil {
 			if poolCfg.ProbeMethod == HTTPUpstreamProbeMethodNone {
@@ -475,11 +481,19 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 
 	requestWriteStart := time.Now()
 	lenConn := conn.NewLenConn(upstream.client)
-	if _, err = lenConn.Write(requestBytes); err != nil {
+	written, writeErr := lenConn.Write(requestBytes)
+	if writeErr != nil {
 		accessLog.SetPhase(httpAccessLogPhaseRequestWrite)
 		accessLog.AddPhaseDuration(httpAccessLogPhaseRequestWrite, time.Since(requestWriteStart))
-		logs.Error("Request write error:", err)
-		return httpProxyAttemptResult{retryable: isRetryableUpstreamDisconnect(err), phase: httpAccessLogPhaseRequestWrite, targetAddr: targetAddr, err: err, reused: reused}
+		logs.Error("Request write error:", writeErr)
+		retryable := isRetryableUpstreamDisconnect(writeErr)
+		if reused {
+			defaultHTTPUpstreamPool.dropIdle(poolKey)
+			if written == 0 || isResponseHeaderDisconnectRetryAllowed(host, r.Method) {
+				retryable = true
+			}
+		}
+		return httpProxyAttemptResult{retryable: retryable, phase: httpAccessLogPhaseRequestWrite, targetAddr: targetAddr, err: writeErr, reused: reused}
 	}
 	accessLog.AddPhaseDuration(httpAccessLogPhaseRequestWrite, time.Since(requestWriteStart))
 
@@ -498,6 +512,9 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 			err = io.ErrUnexpectedEOF
 		}
 		accessLog.SetPhase(httpAccessLogPhaseResponseHeader)
+		if reused {
+			defaultHTTPUpstreamPool.dropIdle(poolKey)
+		}
 		retryable := isRetryableUpstreamDisconnect(err) && isResponseHeaderDisconnectRetryAllowed(host, r.Method)
 		if reused && isHTTPTimeoutError(err) && isResponseHeaderDisconnectRetryAllowed(host, r.Method) {
 			retryable = true
@@ -520,6 +537,9 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 			accessLog.AddPhaseDuration(httpAccessLogPhaseResponseWrite, time.Since(responseWriteStart))
 			accessLog.Finish("upstream response body read failed after upstream status " + strconv.Itoa(resp.StatusCode) + ": " + bodyErr.Error())
 			logs.Error(bodyErr)
+			if reused {
+				defaultHTTPUpstreamPool.dropIdle(poolKey)
+			}
 			retryable := isRetryableUpstreamDisconnect(bodyErr) && isResponseHeaderDisconnectRetryAllowed(host, r.Method)
 			return httpProxyAttemptResult{retryable: retryable, phase: httpAccessLogPhaseResponseBody, targetAddr: targetAddr, err: bodyErr, reused: reused}
 		}
@@ -535,6 +555,9 @@ func (s *httpServer) proxyHTTPRequestOnce(c *conn.Conn, host *file.Host, r *http
 				accessLog.AddPhaseDuration(httpAccessLogPhaseResponseWrite, time.Since(responseWriteStart))
 				accessLog.Finish("upstream response body reader failed after upstream status " + strconv.Itoa(resp.StatusCode) + ": " + readerErr.Error())
 				logs.Error(readerErr)
+				if reused {
+					defaultHTTPUpstreamPool.dropIdle(poolKey)
+				}
 				retryable := isRetryableUpstreamDisconnect(readerErr) && isResponseHeaderDisconnectRetryAllowed(host, r.Method)
 				return httpProxyAttemptResult{retryable: retryable, phase: httpAccessLogPhaseResponseBody, targetAddr: targetAddr, err: readerErr, reused: reused}
 			}
@@ -761,6 +784,7 @@ func isRetryableUpstreamDisconnect(err error) bool {
 		strings.Contains(lower, "connection aborted") ||
 		strings.Contains(lower, "connection was aborted") ||
 		strings.Contains(lower, "forcibly closed") ||
+		strings.Contains(lower, "write on closed conn") ||
 		strings.Contains(lower, "use of closed network connection")
 }
 

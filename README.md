@@ -25,6 +25,10 @@ https://natnps.com/
 
 
 ## 更新日志
+- 2026-12-21  v0.27.41
+  - **修复**：HTTP 上游连接池复用连接写入请求失败（典型错误 `io: write on closed conn`）时返回 502 的问题；将该错误纳入可重试断开判断，复用连接失败后丢弃同目标其余空闲连接并强制下一次尝试新建连接，避免继续命中已关闭的池化连接；幂等请求及未写入任何字节的请求自动重试新连接。
+  - **测试**：新增复用连接写入失败重试新连接、丢弃同 key 空闲连接及 `write on closed conn` 可重试判定的回归测试。
+
 - 2026-12-20  v0.27.40
   - **修复**：`nps_mux.NewMux` 不再调用 `(*net.TCPConn).File()` 查询 `SO_RCVBUF`，改用 `syscall.Conn.SyscallConn().Control` 无侵入查询，避免把原 socket 切成 blocking 模式并泄漏 dup fd；该问题会导致 mux `readSession` 阻塞在 `syscall.Read`、`Close` 无法唤醒，客户端重连替换旧连接时持续泄漏 OS 线程、goroutine 和 fd。
   - **修复**：`Mux.Close()` 增加互斥保护，避免并发关闭同一 mux 时重复关闭 channel/阻塞。

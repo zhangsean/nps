@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +18,23 @@ import (
 	"ehang.io/nps/lib/conn"
 	"ehang.io/nps/lib/file"
 )
+
+type failingWriteClient struct {
+	writes atomic.Int64
+	closed atomic.Bool
+}
+
+func (c *failingWriteClient) Read(p []byte) (int, error) { return 0, io.EOF }
+
+func (c *failingWriteClient) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return 0, errors.New("io: write on closed conn")
+}
+
+func (c *failingWriteClient) Close() error {
+	c.closed.Store(true)
+	return nil
+}
 
 type testProxyBridge struct {
 	target     string
@@ -366,6 +384,61 @@ func TestHTTPUpstreamPoolReuseFailureRetriesWithFreshConnection(t *testing.T) {
 	}
 	if second.accessLog.entry.UpstreamPoolEvent != "reuse_failed_retry" {
 		t.Fatalf("upstream_pool_event = %q, want reuse_failed_retry", second.accessLog.entry.UpstreamPoolEvent)
+	}
+}
+
+func TestHTTPUpstreamPoolReuseWriteFailureRetriesFreshConnection(t *testing.T) {
+	cfg := DefaultHTTPUpstreamPoolConfig()
+	cfg.ProbeMethod = HTTPUpstreamProbeMethodNone
+	withTestHTTPUpstreamPool(t, cfg)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("fresh-ok"))
+	}))
+	defer upstream.Close()
+
+	bridge := &testProxyBridge{target: upstream.Listener.Addr().String(), retryCount: 1}
+	server := &httpServer{BaseServer: BaseServer{bridge: bridge}}
+	host := testPoolProxyHost("api.test", upstream.Listener.Addr().String())
+
+	req := httptest.NewRequest(http.MethodPost, "http://api.test/api/save", strings.NewReader("payload"))
+	req.RequestURI = "/api/save"
+	key := makeHTTPUpstreamPoolKey(host, req, upstream.Listener.Addr().String())
+	stale1 := &failingWriteClient{}
+	stale2 := &failingWriteClient{}
+	for _, client := range []*failingWriteClient{stale1, stale2} {
+		item := &pooledHTTPUpstream{
+			key:        key,
+			client:     client,
+			reader:     bufio.NewReader(client),
+			targetAddr: upstream.Listener.Addr().String(),
+			createdAt:  time.Now(),
+			lastUsed:   time.Now(),
+		}
+		if !defaultHTTPUpstreamPool.put(item, cfg) {
+			t.Fatal("failed to seed stale pooled connection")
+		}
+	}
+
+	result := runTestHTTPProxyRequest(t, server, host, http.MethodPost, "/api/save", "payload")
+	if !result.ok || result.statusCode != http.StatusOK || result.body != "fresh-ok" {
+		t.Fatalf("reused write failure should retry fresh connection: ok=%t status=%d body=%q", result.ok, result.statusCode, result.body)
+	}
+	if bridge.dials.Load() != 1 {
+		t.Fatalf("expected exactly one fresh dial after stale reuse, dials = %d", bridge.dials.Load())
+	}
+	if stale1.writes.Load()+stale2.writes.Load() != 1 {
+		t.Fatalf("expected only one stale connection to be tried, writes = %d", stale1.writes.Load()+stale2.writes.Load())
+	}
+	if !stale1.closed.Load() || !stale2.closed.Load() {
+		t.Fatalf("stale pool entries must be closed/dropped: stale1=%v stale2=%v", stale1.closed.Load(), stale2.closed.Load())
+	}
+	if result.accessLog.entry.UpstreamConn != "new" {
+		t.Fatalf("final upstream_conn = %q, want new", result.accessLog.entry.UpstreamConn)
+	}
+	if result.accessLog.entry.UpstreamPoolEvent != "reuse_failed_retry" {
+		t.Fatalf("upstream_pool_event = %q, want reuse_failed_retry", result.accessLog.entry.UpstreamPoolEvent)
 	}
 }
 

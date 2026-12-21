@@ -502,6 +502,7 @@ func TestRetryableUpstreamDisconnect(t *testing.T) {
 		"unexpected EOF",
 		"write tcp 127.0.0.1:1->127.0.0.1:2: write: broken pipe",
 		"read tcp: connection reset by peer",
+		"io: write on closed conn",
 		"use of closed network connection",
 	} {
 		if !isRetryableUpstreamDisconnect(errors.New(errText)) {
