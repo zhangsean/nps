@@ -44,6 +44,18 @@ type httpServer struct {
 
 var runtimeUpstreamResponseTimeoutNanos atomic.Int64
 
+// DefaultHTTPClientIdleTimeout is the default maximum idle time for a
+// keep-alive connection between the downstream client and nps.
+const DefaultHTTPClientIdleTimeout = 120 * time.Second
+
+var runtimeHTTPClientIdleTimeoutNanos atomic.Int64
+
+var errHTTPClientIdleTimeout = errors.New("http client idle timeout")
+
+func init() {
+	runtimeHTTPClientIdleTimeoutNanos.Store(int64(DefaultHTTPClientIdleTimeout))
+}
+
 func SetUpstreamResponseTimeout(timeout time.Duration) {
 	if timeout < 0 {
 		timeout = 0
@@ -53,6 +65,34 @@ func SetUpstreamResponseTimeout(timeout time.Duration) {
 
 func UpstreamResponseTimeout() time.Duration {
 	return time.Duration(runtimeUpstreamResponseTimeoutNanos.Load())
+}
+
+// SetHTTPClientIdleTimeout sets how long an idle downstream keep-alive
+// connection is kept open before nps closes it. Zero disables the timeout.
+func SetHTTPClientIdleTimeout(timeout time.Duration) {
+	if timeout < 0 {
+		timeout = 0
+	}
+	runtimeHTTPClientIdleTimeoutNanos.Store(int64(timeout))
+}
+
+func HTTPClientIdleTimeout() time.Duration {
+	return time.Duration(runtimeHTTPClientIdleTimeoutNanos.Load())
+}
+
+func readNextHTTPRequest(c *conn.Conn, idleTimeout time.Duration) (*http.Request, error) {
+	if idleTimeout > 0 {
+		_ = c.SetReadDeadline(time.Now().Add(idleTimeout))
+	}
+	r, err := http.ReadRequest(bufio.NewReader(c))
+	_ = c.SetReadDeadline(time.Time{})
+	if err != nil {
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			return nil, errHTTPClientIdleTimeout
+		}
+		return nil, err
+	}
+	return r, nil
 }
 
 func NewHttp(bridge *bridge.Bridge, c *file.Tunnel, httpPort, httpsPort int, useCache bool, cacheLen int, addOrigin bool, upstreamResponseTimeout time.Duration) *httpServer {
@@ -308,8 +348,11 @@ reset:
 
 	readReq:
 		//read req from connection
-		r, err = http.ReadRequest(bufio.NewReader(c))
+		r, err = readNextHTTPRequest(c, HTTPClientIdleTimeout())
 		if err != nil {
+			if errors.Is(err, errHTTPClientIdleTimeout) {
+				logs.Debug("http client idle timeout, closing connection, remote address %s", remoteAddr)
+			}
 			break
 		}
 		r.URL.Scheme = resolveRequestScheme(r, transportScheme)
@@ -956,12 +999,15 @@ func resolveRequestScheme(r *http.Request, transportScheme string) string {
 }
 
 func (s *httpServer) NewServer(port int, scheme string) *http.Server {
+	idleTimeout := HTTPClientIdleTimeout()
 	return &http.Server{
 		Addr: ":" + strconv.Itoa(port),
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.URL.Scheme = resolveRequestScheme(r, scheme)
 			s.handleTunneling(w, r)
 		}),
+		ReadHeaderTimeout: idleTimeout,
+		IdleTimeout:       idleTimeout,
 		// Disable HTTP/2.
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 	}
@@ -985,12 +1031,15 @@ func (s *httpServer) NewServerWithTls(port int, scheme string, l net.Listener, c
 		return err
 	}
 
+	idleTimeout := HTTPClientIdleTimeout()
 	s2 := &http.Server{
 		Addr: ":" + strconv.Itoa(port),
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.URL.Scheme = resolveRequestScheme(r, scheme)
 			s.handleTunneling(w, r)
 		}),
+		ReadHeaderTimeout: idleTimeout,
+		IdleTimeout:       idleTimeout,
 		// Disable HTTP/2.
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 		TLSConfig:    config,
@@ -1002,12 +1051,15 @@ func (s *httpServer) NewServerWithTls(port int, scheme string, l net.Listener, c
 // NewServerWithTLSConfig starts an HTTPS listener with a caller supplied TLS
 // configuration (for example a certificate provider that reloads on renewal).
 func (s *httpServer) NewServerWithTLSConfig(scheme string, l net.Listener, config *tls.Config) error {
+	idleTimeout := HTTPClientIdleTimeout()
 	s2 := &http.Server{
 		Addr: ":0",
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.URL.Scheme = resolveRequestScheme(r, scheme)
 			s.handleTunneling(w, r)
 		}),
+		ReadHeaderTimeout: idleTimeout,
+		IdleTimeout:       idleTimeout,
 		// Disable HTTP/2.
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 		TLSConfig:    config,

@@ -42,6 +42,7 @@ var hotConfigKeys = map[string]struct{}{
 	"disconnect_timeout":                           {},
 	"global_black_ip_list":                         {},
 	"http_add_origin_header":                       {},
+	"http_client_idle_timeout_seconds":             {},
 	"http_trust_forwarded_proto":                   {},
 	"http_upstream_keepalive":                      {},
 	"http_upstream_keepalive_idle_timeout_seconds": {},
@@ -136,6 +137,7 @@ type ConfigApplyPlan struct {
 	retryCount                   int
 	retryInterval                int
 	upstreamTimeout              int
+	clientIdleTimeout            int
 	upstreamPoolEnabled          bool
 	upstreamPoolIdleTimeout      int
 	upstreamPoolMaxTTL           int
@@ -229,6 +231,9 @@ func PrepareConfigApply(values map[string]string, changed []string) (*ConfigAppl
 	if plan.upstreamTimeout, err = configInt(plan.values, "upstream_response_timeout_seconds", 0, 0, 86400); err != nil {
 		return nil, err
 	}
+	if plan.clientIdleTimeout, err = configInt(plan.values, "http_client_idle_timeout_seconds", 120, 0, 86400); err != nil {
+		return nil, err
+	}
 	plan.upstreamPoolEnabled = true
 	if raw := strings.TrimSpace(plan.values["http_upstream_keepalive"]); raw != "" {
 		value, parseErr := strconv.ParseBool(raw)
@@ -312,6 +317,7 @@ func (plan *ConfigApplyPlan) Apply() error {
 		Bridge.UpdateRuntimeConfig(plan.disconnect, plan.clientTimeout, plan.targetTimeout, plan.retryCount, plan.retryInterval)
 	}
 	proxy.SetUpstreamResponseTimeout(time.Duration(plan.upstreamTimeout) * time.Second)
+	proxy.SetHTTPClientIdleTimeout(time.Duration(plan.clientIdleTimeout) * time.Second)
 	proxy.SetHTTPUpstreamPoolConfig(proxy.HTTPUpstreamPoolConfig{
 		Enabled:          plan.upstreamPoolEnabled,
 		IdleTimeout:      time.Duration(plan.upstreamPoolIdleTimeout) * time.Second,

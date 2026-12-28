@@ -177,6 +177,8 @@ func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 		if upstreamResponseTimeout < 0 {
 			upstreamResponseTimeout = 0
 		}
+		clientIdleTimeoutSeconds := beego.AppConfig.DefaultInt("http_client_idle_timeout_seconds", int(proxy.DefaultHTTPClientIdleTimeout/time.Second))
+		proxy.SetHTTPClientIdleTimeout(time.Duration(clientIdleTimeoutSeconds) * time.Second)
 		upstreamPoolConfig := proxy.DefaultHTTPUpstreamPoolConfig()
 		upstreamPoolConfig.Enabled = beego.AppConfig.DefaultBool("http_upstream_keepalive", upstreamPoolConfig.Enabled)
 		upstreamPoolConfig.IdleTimeout = time.Duration(beego.AppConfig.DefaultInt("http_upstream_keepalive_idle_timeout_seconds", int(upstreamPoolConfig.IdleTimeout/time.Second))) * time.Second

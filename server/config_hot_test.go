@@ -35,11 +35,13 @@ func TestPrepareConfigApplyClassifiesAndValidates(t *testing.T) {
 func TestConfigApplyPlanUpdatesRuntimeBridgeAndHTTPConfig(t *testing.T) {
 	previousBridge := Bridge
 	previousTimeout := proxy.UpstreamResponseTimeout()
+	previousClientIdleTimeout := proxy.HTTPClientIdleTimeout()
 	previousBlackIps := proxy.GlobalBlackIpList()
 	previousPoolConfig := proxy.GetHTTPUpstreamPoolConfig()
 	t.Cleanup(func() {
 		Bridge = previousBridge
 		proxy.SetUpstreamResponseTimeout(previousTimeout)
+		proxy.SetHTTPClientIdleTimeout(previousClientIdleTimeout)
 		proxy.SetGlobalBlackIpList(previousBlackIps)
 		proxy.SetHTTPUpstreamPoolConfig(previousPoolConfig)
 	})
@@ -51,8 +53,9 @@ func TestConfigApplyPlanUpdatesRuntimeBridgeAndHTTPConfig(t *testing.T) {
 	values["target_connect_retry_count"] = "3"
 	values["target_connect_retry_interval_ms"] = "750"
 	values["upstream_response_timeout_seconds"] = "12"
+	values["http_client_idle_timeout_seconds"] = "45"
 	values["global_black_ip_list"] = "192.0.2.10"
-	plan, err := PrepareConfigApply(values, []string{"disconnect_timeout", "client_connect_timeout_seconds", "target_connect_timeout_seconds", "target_connect_retry_count", "target_connect_retry_interval_ms", "upstream_response_timeout_seconds", "global_black_ip_list"})
+	plan, err := PrepareConfigApply(values, []string{"disconnect_timeout", "client_connect_timeout_seconds", "target_connect_timeout_seconds", "target_connect_retry_count", "target_connect_retry_interval_ms", "upstream_response_timeout_seconds", "http_client_idle_timeout_seconds", "global_black_ip_list"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +68,9 @@ func TestConfigApplyPlanUpdatesRuntimeBridgeAndHTTPConfig(t *testing.T) {
 	}
 	if got := proxy.UpstreamResponseTimeout(); got != 12*time.Second {
 		t.Fatalf("upstream timeout = %s", got)
+	}
+	if got := proxy.HTTPClientIdleTimeout(); got != 45*time.Second {
+		t.Fatalf("client idle timeout = %s", got)
 	}
 	if !proxy.IsGlobalBlackIp("192.0.2.10:443") || proxy.IsGlobalBlackIp("192.0.2.11:443") {
 		t.Fatal("global IP blacklist was not applied")
@@ -85,6 +91,11 @@ func TestPrepareConfigApplyRejectsInvalidValues(t *testing.T) {
 	delete(values, "web_password")
 	if _, err := PrepareConfigApply(values, []string{"web_password"}); err == nil {
 		t.Fatal("missing web password should be rejected")
+	}
+	values = requiredTestConfig()
+	values["http_client_idle_timeout_seconds"] = "-1"
+	if _, err := PrepareConfigApply(values, []string{"http_client_idle_timeout_seconds"}); err == nil {
+		t.Fatal("negative client idle timeout should be rejected")
 	}
 	values = requiredTestConfig()
 	values["global_black_ip_list"] = "192.0.2.10,not-an-ip"

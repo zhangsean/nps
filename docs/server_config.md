@@ -37,6 +37,7 @@ target_connect_timeout_seconds|npc 或 nps LocalProxy 连接目标服务器的�
 target_connect_retry_count|npc 或 nps LocalProxy 连接目标服务器失败或超时时的重试次数，默认 2；配置 0 表示不重试
 target_connect_retry_interval_ms|npc 或 nps LocalProxy 连接目标服务器失败后、下一次重试前的最大随机等待毫秒数，默认 0 表示不等待；配置 500 表示随机等待 1~500ms
 upstream_response_timeout_seconds|nps HTTP 代理等待上游响应头的超时时间，直接配置秒数，默认 0 表示不限制；超时后返回 504，并在访问日志中标记 `phase=response_header`
+http_client_idle_timeout_seconds|客户端到 nps 的 HTTP keep-alive 连接空闲超时，单位秒，默认 120；超过该时间没有新请求时 nps 主动关闭连接，0 表示不限制；仅作用于请求之间的空闲期，不影响长请求、WebSocket 与大文件传输，支持热更新
 http_upstream_keepalive|HTTP 域名代理是否复用上游 TCP/TLS 连接池，默认 `true`；上游响应会完整缓冲后再返回下游，避免分批/分块响应被截断；复用连接按配置探活
 http_upstream_keepalive_idle_timeout_seconds|连接池空闲连接保留时间，单位秒，默认 30；应小于上游/NAT 空闲超时
 http_upstream_keepalive_max_ttl_seconds|连接池连接最大存活时间，单位秒，默认 300；0 表示不限制
